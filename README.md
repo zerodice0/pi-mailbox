@@ -70,6 +70,14 @@ pi install ~/workspace/development/pi-mailbox
 
 상태 표시줄의 `mail ✉ 3 !1 …`은 대기 중인 메일 수, 긴급 메일 수, 처리 중인 묶음을 뜻합니다. HAM 백엔드에서는 `HAM ✉ 3 !1 …`처럼 앞에 `HAM`이 표시됩니다.
 
+### 갱신 알림
+
+pi는 확장 코드를 프로세스가 시작할 때와 `/reload`할 때만 읽습니다. `git pull`로 체크아웃을 갱신해도 실행 중인 세션은 옛 코드로 계속 동작하고, `/new`나 `/resume`으로도 바뀌지 않습니다. 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 다음 한 줄이 뜹니다. `/reload`를 실행하면 사라집니다.
+
+```
+updated on disk, /reload to use: pi-mailbox f03978c→e0337c7
+```
+
 ## 설정(local)
 
 `~/.pi/agent/mailbox/config.json`에서 처리 조건을 바꿀 수 있습니다.

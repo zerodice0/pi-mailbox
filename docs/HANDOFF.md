@@ -12,18 +12,20 @@
 - **변경 순서:** HAM 프로토콜에 맞춰야 하는 변경은 HAM 저장소에 먼저 반영합니다. HAM은 모든 호스트를 함께 업그레이드해야 합니다.
 - **HAM 없이 쓰는 경우:** HAM이 없거나 Herdr 밖이면 local 백엔드로 동작합니다(`PI_MAILBOX_BACKEND`로 강제할 수 있습니다).
 
-## 배포 상태 (2026-11-28)
+## 배포 상태 (2026-12-01)
 
 | 호스트 | pi-mailbox | HAM | Herdr pi 통합 |
 |---|---|---|---|
-| Mac Studio | `e408c47`(SSH 시간 초과로 미갱신) | `194be93`(GitHub 설치, 미갱신) | v9 |
-| macbook-pro | `ebb3d7f`(`git pull`) | `dc42031`(`ham rollout`) | v9 |
-| winmini | `ebb3d7f`(`git pull`) | `dc42031`(로컬 체크아웃) | v9 |
-| rogallyx | `ebb3d7f`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
-| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `ebb3d7f` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `ebb3d7f` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| winmax2 | `88a5fb7`(`git pull`, 테스트 통과) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
+| Mac Studio | `e0337c7`(`git pull`, 테스트 통과) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
+| macbook-pro | `e0337c7`(`git pull`, 테스트 통과) | `dc42031`(`ham rollout`) | v9 |
+| winmini | `e0337c7`(`git pull`, 테스트 통과) | `dc42031`(로컬 체크아웃) | v9 |
+| rogallyx | `e0337c7`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
+| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `e0337c7` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `e0337c7` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| winmax2 | `88a5fb7`(오프라인이라 `f03978c`, `e0337c7` 미반영) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
 
+- HAM 열은 2026-11-28에 확인한 값입니다. Mac Studio만 2026-12-01에 다시 확인했습니다.
+- pi는 확장 코드를 프로세스 시작과 `/reload` 때만 읽습니다. `/new`와 `/resume`은 이미 읽은 코드를 그대로 씁니다. `e0337c7`부터는 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 `updated on disk, /reload to use: pi-mailbox <읽은 commit>→<현재 commit>` 한 줄이 뜹니다. `src/updates.ts`는 pi-team의 `updates.ts`(`d8a2a95`)를 그대로 복사한 파일이며, 다른 pi 확장의 사본과 한 줄을 함께 씁니다. 고칠 점은 pi-team에서 고쳐 다시 복사합니다.
 - HAM `dc42031`부터 `pi_observed_idle`을 지원합니다. 이 HAM에서는 pi가 직접 확인한 idle로 깨우며, Herdr turn 상태를 보지 않습니다. 옛 HAM(Mac Studio)에서는 turn 상태로 판단합니다.
 - pi-mailbox는 HAM plugin root를 요청할 때마다 새로 찾으므로, HAM 갱신으로 root 경로가 바뀌어도 `/reload`가 필요하지 않습니다. pi-mailbox 자체를 갱신했을 때만 `/reload`가 필요합니다.
 - pi-mailbox 표의 commit은 각 호스트 체크아웃의 `HEAD`입니다. 관리 체크아웃에서 push한 뒤 다른 호스트에서 `git pull --ff-only`로 맞춥니다.
