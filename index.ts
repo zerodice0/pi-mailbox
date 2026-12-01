@@ -13,6 +13,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BOARD_KEYS } from "./src/board.ts";
+import { watchUpdates } from "./src/updates.ts";
 import { cardLines, parseBundle } from "./src/card.ts";
 import { PiMailbox, type Backend } from "./src/core.ts";
 import { callReceiver, hamAvailable, insideHerdr } from "./src/ham.ts";
@@ -67,6 +68,8 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
   const env = process.env;
   // pi-subagents children never receive or send; their parent session owns the mailbox.
   if (env.PI_SUBAGENT_CHILD) return;
+  // Says above the editor when this checkout moved past the code the session loaded (/reload is due).
+  watchUpdates(pi, "pi-mailbox");
   const kind = await chooseBackend(env);
   let store: LocalMailbox | undefined;
   const local = () => (store ??= new LocalMailbox());
