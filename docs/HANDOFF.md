@@ -16,13 +16,13 @@
 
 | 호스트 | pi-mailbox | HAM | Herdr pi 통합 |
 |---|---|---|---|
-| Mac Studio | `e0337c7`(`git pull`, 테스트 통과) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
-| macbook-pro | `e0337c7`(`git pull`, 테스트 통과) | `dc42031`(`ham rollout`) | v9 |
-| winmini | `e0337c7`(`git pull`, 테스트 통과) | `dc42031`(로컬 체크아웃) | v9 |
-| rogallyx | `e0337c7`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
-| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `e0337c7` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `e0337c7` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| winmax2 | `88a5fb7`(오프라인이라 `f03978c`, `e0337c7` 미반영) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
+| Mac Studio | `64d070a`(`git pull`, 테스트 통과) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
+| macbook-pro | `64d070a`(`git pull`, 테스트 통과) | `dc42031`(`ham rollout`) | v9 |
+| winmini | `64d070a`(`git pull`, 테스트 통과) | `dc42031`(로컬 체크아웃) | v9 |
+| rogallyx | `64d070a`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
+| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `64d070a` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `64d070a` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| winmax2 | `88a5fb7`(오프라인이라 `f03978c` 이후 미반영) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
 
 - HAM 열은 2026-11-28에 확인한 값입니다. Mac Studio만 2026-12-01에 다시 확인했습니다.
 - pi는 확장 코드를 프로세스 시작과 `/reload` 때만 읽습니다. `/new`와 `/resume`은 이미 읽은 코드를 그대로 씁니다. `e0337c7`부터는 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 `updated on disk, /reload to use: pi-mailbox <읽은 commit>→<현재 commit>` 한 줄이 뜹니다. `src/updates.ts`는 pi-team의 `updates.ts`(`d8a2a95`)를 그대로 복사한 파일이며, 다른 pi 확장의 사본과 한 줄을 함께 씁니다. 고칠 점은 pi-team에서 고쳐 다시 복사합니다.
