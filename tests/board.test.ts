@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { BOARD_KEYS, BOTTOM, MailboxBoard, WIDTH, age, boardOptions, loadPosition, ordered, savePosition, who,
   type BoardSnapshot } from "../src/board.ts";
-import { cardLines, parseBundle } from "../src/card.ts";
+import { cardLines, mailCard, parseBundle } from "../src/card.ts";
 import type { InboxItem } from "../src/types.ts";
 
 const strip = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -144,4 +144,78 @@ test("local backend bundles parse the same way", async () => {
   expect(bundle.backend).toBe("local");
   expect(bundle.messages[0]).toMatchObject({ sender: "user@rogallyx", kind: "action", urgency: "cancel",
     target: "00000000-0000-4000-8000-000000000001", body: "Stop that.\nWrong repo.", truncated: false });
+});
+
+test("a card wraps its text once per width: unchanged frames reuse the same lines", () => {
+  let measured = 0;
+  const counting = (text: string) => { measured++; return measure(text); };
+  let key = "ctrl+o";
+  const bundle = parseBundle(BUNDLE)!;
+  const card = mailCard(bundle, BUNDLE, { expanded: false, outputPad: 1, keyText: () => key }, counting);
+  const first = card.render(100);
+  expect(first).toEqual(cardLines(bundle, 100, 1, false, measure, "ctrl+o", BUNDLE));
+  const afterFirst = measured;
+  expect(afterFirst).toBeGreaterThan(0);
+  expect(card.render(100)).toBe(first);            // same array, nothing measured again
+  expect(card.render(100)).toBe(first);
+  expect(measured).toBe(afterFirst);
+
+  const narrow = card.render(60);                   // another width is drawn again
+  expect(narrow).not.toBe(first);
+  expect(narrow).toEqual(cardLines(bundle, 60, 1, false, measure, "ctrl+o", BUNDLE));
+  const afterNarrow = measured;
+  expect(afterNarrow).toBeGreaterThan(afterFirst);
+  expect(card.render(60)).toBe(narrow);
+  expect(measured).toBe(afterNarrow);
+
+  key = "alt+o";                                    // the hint names the key, so a rebinding redraws
+  expect(card.render(60).map(strip).join("\n")).toContain("alt+o shows");
+  const afterKey = measured;
+  card.invalidate();
+  expect(card.render(60)).toEqual(card.render(60));
+  expect(measured).toBeGreaterThan(afterKey);
+
+  // The expanded card (the long one) is cached the same way.
+  const expanded = mailCard(bundle, BUNDLE, { expanded: true, outputPad: 1, keyText: () => key }, counting);
+  const lines = expanded.render(100);
+  const afterExpanded = measured;
+  expect(expanded.render(100)).toBe(lines);
+  expect(measured).toBe(afterExpanded);
+});
+
+test("the panel redraws only when what it shows changes", () => {
+  let measured = 0, now = NOW;
+  const state: BoardSnapshot = { backend: "ham", items: [item(0), item(1)], urgent: new Set(), processing: false };
+  const board = new MailboxBoard({ snapshot: () => ({ ...state, urgent: new Set(state.urgent) }), overlay: boardOptions(),
+    terminal: () => ({ columns: 200, rows: 50 }), measure: text => { measured++; return measure(text); },
+    requestRender: () => undefined, moved: () => undefined, now: () => now });
+  const first = board.render(WIDTH);
+  const cost = measured;
+  expect(board.render(WIDTH)).toBe(first);          // the selection settled in the first frame
+  expect(measured).toBe(cost);
+  const redrawn = (change: () => void) => {
+    const before = measured;
+    change();
+    const lines = board.render(WIDTH);
+    const drew = measured > before;
+    expect(board.render(WIDTH)).toBe(lines);        // and the new frame is kept in turn
+    return drew;
+  };
+  expect(redrawn(() => { now += 20_000; })).toBe(false);                        // no visible age changed
+  expect(redrawn(() => { now += 60_000; })).toBe(true);                         // "now" became "1m"
+  expect(redrawn(() => { state.items = [...state.items, item(2)]; })).toBe(true);
+  expect(redrawn(() => { state.items = state.items.map(entry => ({ ...entry })); })).toBe(false);  // same mail, new objects
+  expect(redrawn(() => { state.urgent = new Set([item(1).message_id]); })).toBe(true);
+  expect(redrawn(() => { state.processing = true; })).toBe(true);
+  expect(redrawn(() => { state.error = "receiver unavailable"; })).toBe(true);
+  expect(redrawn(() => { state.error = undefined; })).toBe(true);
+  expect(redrawn(() => { board.handleMouse(mouse("wheel", 3, 0, 0, { wheelDelta: 1 }) as never); })).toBe(true);   // selection moved
+  expect(redrawn(() => { board.handleMouse(mouse("press", 0, 150, 30) as never); })).toBe(true);                    // title lights up
+  expect(redrawn(() => { board.handleMouse(mouse("drag", 0, 140, 28) as never); })).toBe(false);                    // moving redraws nothing
+  expect(redrawn(() => { board.handleMouse(mouse("release", 0, 140, 28) as never); })).toBe(true);
+  expect(redrawn(() => { board.invalidate(); })).toBe(true);
+  // What is kept equals a fresh draw of the same state.
+  const kept = board.render(WIDTH);
+  board.invalidate();
+  expect(board.render(WIDTH)).toEqual(kept);
 });

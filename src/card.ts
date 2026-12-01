@@ -81,3 +81,26 @@ export function cardLines(bundle: Bundle, width: number, pad: number, expanded: 
   }
   return out;
 }
+
+/**
+ * The transcript component for one bundle. pi renders every transcript component on every frame
+ * (about eight a second while the agent works, and on each key press), and wrapping measures the
+ * text character by character, so a session with several cards paid for the same wrap again and
+ * again. The lines only depend on the width and the expand key label: pi builds a new component
+ * when the expanded state, the padding or the theme changes. They are kept until one of those differs.
+ */
+export function mailCard(bundle: Bundle, raw: string,
+                         options: { expanded: boolean; outputPad: number; keyText: (keybinding: "app.tools.expand") => string },
+                         measure: Measure): { render(width: number): string[]; invalidate(): void } {
+  let cache: { width: number; expandKey: string; lines: string[] } | undefined;
+  return {
+    render(width: number): string[] {
+      const expandKey = options.keyText("app.tools.expand");
+      if (cache?.width === width && cache.expandKey === expandKey) return cache.lines;
+      const lines = cardLines(bundle, width, options.outputPad, options.expanded, measure, expandKey, raw);
+      cache = { width, expandKey, lines };
+      return lines;
+    },
+    invalidate(): void { cache = undefined; },
+  };
+}

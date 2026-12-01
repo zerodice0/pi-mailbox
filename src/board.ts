@@ -142,13 +142,29 @@ export class MailboxBoard {
     now?: () => number;
   }) {}
 
-  invalidate(): void {}
+  /** The last frame and what it was drawn from; see `signature`. */
+  private cache?: { key: string; lines: string[] };
+
+  invalidate(): void { this.cache = undefined; }
+
+  /**
+   * Everything a frame depends on, as one cheap string: pi draws overlays on every frame, and
+   * drawing measures text character by character. Ages are part of it as shown ("now", "3m"), so a
+   * frame is redrawn exactly when a visible age changes.
+   */
+  private signature(snapshot: BoardSnapshot, width: number, now: number): string {
+    return [width, this.selectedId ?? "", this.drag ? 1 : 0, snapshot.backend, snapshot.processing ? 1 : 0, snapshot.error ?? "",
+      ...snapshot.items.map(item => [item.message_id, item.state, item.kind, item.urgency ?? "",
+        snapshot.urgent.has(item.message_id) ? 1 : 0, age(item.created_at, now)].join(":"))].join("|");
+  }
 
   render(width: number): string[] {
     const { measure } = this.options;
     const snapshot = this.options.snapshot();
+    const now = this.options.now?.() ?? Date.now();
+    if (this.cache?.key === this.signature(snapshot, width, now)) return this.cache.lines;
     const inner = width - 4;
-    const { lines, list, selected } = boardLines(snapshot, this.selectedId, inner, measure, this.options.now?.() ?? Date.now());
+    const { lines, list, selected } = boardLines(snapshot, this.selectedId, inner, measure, now);
     this.list = list;
     this.selectedId = selected;
     const queued = snapshot.items.length, urgent = snapshot.items.filter(item => item.urgency || snapshot.urgent.has(item.message_id)).length;
@@ -165,6 +181,8 @@ export class MailboxBoard {
     ];
     this.listTop = 2;
     this.height = out.length;
+    // Keyed after the selection settled above, so the next unchanged frame matches.
+    this.cache = { key: this.signature(snapshot, width, now), lines: out };
     return out;
   }
 

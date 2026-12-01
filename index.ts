@@ -14,7 +14,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { BOARD_KEYS } from "./src/board.ts";
 import { watchUpdates } from "./src/updates.ts";
-import { cardLines, parseBundle } from "./src/card.ts";
+import { mailCard, parseBundle } from "./src/card.ts";
 import { PiMailbox, type Backend } from "./src/core.ts";
 import { callReceiver, hamAvailable, insideHerdr } from "./src/ham.ts";
 import { LocalMailbox, type Sender, type StoredMessage } from "./src/local.ts";
@@ -81,8 +81,7 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
     const raw = typeof message.content === "string" ? message.content : "";
     const bundle = parseBundle(raw);
     if (!bundle) return undefined;
-    return { render: (width: number) => cardLines(bundle, width, options.outputPad, options.expanded, visibleWidth,
-      options.keyText("app.tools.expand"), raw), invalidate() {} };
+    return mailCard(bundle, raw, options, visibleWidth);
   });
 
   pi.on("session_start", (_event, ctx) => mailbox.start(ctx));
