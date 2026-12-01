@@ -93,9 +93,13 @@ export const STALE_TURN_MS = 60000;
  * Terminal input that is not the user typing: focus reports, mouse reports (SGR and X10), cursor
  * position and device attribute replies, kitty keyboard flag replies, OSC and DCS replies.
  */
-const NOT_TYPING = /^(?:\x1b\[[IO]|\x1b\[<[\d;]*[Mm]|\x1b\[M[\s\S]{3}|\x1b\[\d+;\d+R|\x1b\[[?>][\d;]*c|\x1b\[\?\d*u|\x1b\][\s\S]*(?:\x07|\x1b\\)|\x1bP[\s\S]*\x1b\\)+$/;
+const NOT_TYPING = /^(?:\x1b\[[IO]|\x1b\[[\d:]*;\d*:3(?:;[\d:]*)?[A-Za-z~]|\x1b\[<[\d;]*[Mm]|\x1b\[M[\s\S]{3}|\x1b\[\d+;\d+R|\x1b\[[?>][\d;]*c|\x1b\[\?\d*u|\x1b\][\s\S]*(?:\x07|\x1b\\)|\x1bP[\s\S]*\x1b\\)+$/;
 /** While mail keeps waiting for the same reason, the trace repeats that reason this often. */
 export const TRACE_HEARTBEAT_MS = 600000;
+/** How often mail held behind an untouched draft is rechecked once the quiet time has passed. */
+export const DRAFT_RECHECK_MS = 30000;
+/** A recheck that finds new typing behind the same reason is traced at most this often. */
+export const TRACE_INPUT_MS = 10000;
 export const isTyping = (data: string): boolean => data.length > 0 && !NOT_TYPING.test(data);
 const unref = <T>(timer: T): T => {
   (timer as { unref?: () => void } | undefined)?.unref?.();
@@ -135,6 +139,7 @@ export class PiMailbox {
   /** Threads injected into the current run; cleared once pi settles idle. */
   readonly activeThreads = new Set<string>();
   private inputSerial = 0;
+  /** When the user last typed, submitted a prompt or ran a command; 0 while a new pi process has seen no input yet. */
   private lastKey = Date.now();
   private preparing = 0;
   private running = false;
@@ -230,7 +235,11 @@ export class PiMailbox {
       void this.kick(this.ctx ?? ctx);
     }, Math.max(0, delay));
   }
-  async start(ctx: ExtensionContext): Promise<void> {
+  /**
+   * `reason` is pi's session_start reason. A process that just started has seen no input, so mail
+   * waiting for it is handled at once; /reload, /new, /resume and /fork were just typed by the user.
+   */
+  async start(ctx: ExtensionContext, reason?: string): Promise<void> {
     if (!this.eligible(ctx)) return;
     const session = ctx.sessionManager.getSessionFile();
     if (!session || !path.isAbsolute(session)) return;
@@ -238,9 +247,10 @@ export class PiMailbox {
     this.ctx = ctx;
     this.sessionRef = session;
     this.running = ctx.isIdle() === false;
-    this.lastKey = Date.now();
+    this.lastKey = reason === "startup" ? 0 : Date.now();
+    this.inputs = 0; this.lastInput = "";
     this.trace = new Trace(defaultRoot(this.environment), session, () => this.now());
-    this.trace.write("start", { backend: this.backend.name });
+    this.trace.write("start", { backend: this.backend.name, reason });
     this.unsubscribe = ctx.ui.onTerminalInput(data => {
       // Only typing and paste reset the quiet time; mouse, focus and terminal replies do not.
       if (!isTyping(data)) return undefined;
@@ -354,7 +364,9 @@ export class PiMailbox {
     this.pending.set(claim.claim_id, pending);
     for (const thread of threads) this.activeThreads.add(thread);
     this.trace?.write("claimed", { claim: claim.claim_id.slice(0, 8), via: claim.via, messages: claim.messages.length,
-      urgent: claim.messages.filter(message => message.urgency).length || undefined, idle_source: claim.idle_source });
+      urgent: claim.messages.filter(message => message.urgency).length || undefined, idle_source: claim.idle_source,
+      ...this.typed() });
+    this.inputs = 0;
     return pending;
   }
   /**
@@ -516,10 +528,12 @@ export class PiMailbox {
     if (state.role === null) return [{ key: "no-role", text: "this session has no HAM role in this repository (mode off or not a member)" }];
     const thresholds = state.thresholds;
     const quietFor = Date.now() - this.lastKey, needed = thresholds.idle_minutes * 60000;
+    // Emptying the editor is typing, which moves the quiet deadline, so nothing can pass before it.
+    // Past the deadline a draft that just sits there is looked at again slowly: each look asks the backend.
     if (!this.editorEmpty(ctx)) blockers.push({ key: "draft", text: "the editor has a draft",
-      retry: () => this.schedule(ctx, Math.max(1000, this.lastKey + needed - Date.now())) });
+      retry: () => this.schedule(ctx, Math.max(DRAFT_RECHECK_MS, this.lastKey + needed - Date.now())) });
     if (!state.skip_input_quiet && quietFor < needed) blockers.push({
-      key: "input-quiet", text: `terminal input ${Math.round(quietFor / 1000)}s ago; waits for ${thresholds.idle_minutes} min without input`,
+      key: "input-quiet", text: `typed ${Math.round(quietFor / 1000)}s ago; waits for ${thresholds.idle_minutes} min without typing`,
       retry: () => this.schedule(ctx, Math.max(1000, this.lastKey + needed - Date.now())) });
     if (blockers.length) return blockers;
     if (!observesIdle(state) && !Object.hasOwn(WAKE_READY_STATES, state.turn_state))
@@ -537,22 +551,30 @@ export class PiMailbox {
     this.lastRecovery = { what, at: this.now() };
     this.trace?.write("recovered", { what });
   }
+  /**
+   * Typing since the last trace line: how long ago, how many inputs and the kind of the last one
+   * (never the text). `quiet_s` is absent while this pi process has seen no input at all.
+   */
+  private typed(): Record<string, unknown> {
+    return { quiet_s: this.lastKey ? Math.round((Date.now() - this.lastKey) / 1000) : undefined,
+      inputs: this.inputs, last_input: this.lastInput || undefined };
+  }
   /** What the gates saw, for a trace line. Counts and lengths only, never the text itself. */
   private conditions(ctx: ExtensionContext, state: Inspection): Record<string, unknown> {
     let editor: number | undefined;
     try { editor = ctx.ui.getEditorText().length; } catch { /* no editor in this mode */ }
     return { queued: state.queued_total, urgent: state.urgent.length || undefined, turn_state: state.turn_state,
       pi_idle: ctx.isIdle(), running: this.running || undefined, dialogs: this.blocked || undefined,
-      pi_queue: ctx.hasPendingMessages() || undefined, editor, quiet_s: Math.round((Date.now() - this.lastKey) / 1000),
-      inputs: this.inputs, last_input: this.lastInput || undefined };
+      pi_queue: ctx.hasPendingMessages() || undefined, editor, ...this.typed() };
   }
   /**
    * Record why mail is waiting: once when the reason changes, then every TRACE_HEARTBEAT_MS while the
-   * same reason holds, so a long wait shows how long it lasted and whether input kept arriving.
+   * same reason holds, so a long wait shows how long it lasted. A recheck that finds new typing is
+   * recorded too (at most every TRACE_INPUT_MS): that typing is what moved the wake further away.
    */
   private mark(ctx: ExtensionContext, state: Inspection, key: string, text: string, also: string[] = []): void {
     const now = this.now(), same = key === this.traceKey;
-    if (same && now - this.traceAt < TRACE_HEARTBEAT_MS) return;
+    if (same && now - this.traceAt < (this.inputs ? TRACE_INPUT_MS : TRACE_HEARTBEAT_MS)) return;
     this.trace?.write(same ? "still" : "wait", { key, text, also: also.length ? also : undefined, ...this.conditions(ctx, state) });
     this.traceKey = key; this.traceAt = now; this.inputs = 0;
   }
@@ -698,7 +720,7 @@ export class PiMailbox {
       (this.idleSource ? ` · last wake admitted by ${this.idleSource}` : ""));
     lines.push(`Session: pi ${ctx.isIdle() ? "idle" : "busy"} · turn running ${this.running ? "yes" : "no"} · dialogs ${this.blocked}` +
       ` · preparing ${this.preparing} · pi queue ${ctx.hasPendingMessages() ? "not empty" : "empty"}`);
-    lines.push(`Input: editor ${this.editorEmpty(ctx) ? "empty" : "has a draft"} · last input ${ago(Date.now() - this.lastKey)} ago` +
+    lines.push(`Input: editor ${this.editorEmpty(ctx) ? "empty" : "has a draft"} · last input ${this.lastKey ? ago(Date.now() - this.lastKey) + " ago" : "none since pi started"}` +
       ` (needs ${state.thresholds.idle_minutes}m)`);
     if (this.pending.size) lines.push(`Claims in flight: ${[...this.pending.values()].map(item => `${item.claim_id.slice(0, 8)} ${item.phase}`).join(", ")}`);
     if (this.errors.size && this.lastError) lines.push(`Receiver error: ${this.lastError}`);

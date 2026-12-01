@@ -86,7 +86,7 @@ updated on disk, /reload to use: pi-mailbox f03978c→e0337c7
 { "idle_minutes": 1, "coalesce_seconds": 10, "wakes_per_hour": 12, "max_hop": 10 }
 ```
 
-- `idle_minutes`: 마지막 입력 이후 기다리는 시간(분)입니다.
+- `idle_minutes`: 마지막 입력 이후 기다리는 시간(분)입니다. 방금 띄워서 아직 아무것도 입력하지 않은 세션은 기다리지 않고 바로 처리합니다.
 - `coalesce_seconds`: 새 메일을 모아서 처리하기 위해 기다리는 시간(초)입니다.
 - `wakes_per_hour`: idle 상태에서 자동으로 시작하는 턴의 시간당 최대 횟수입니다. 에이전트끼리 답장을 무한히 주고받는 것을 막습니다.
 - `max_hop`: 답장이 이어질 수 있는 최대 횟수입니다.

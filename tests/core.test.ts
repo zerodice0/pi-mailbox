@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { PiMailbox, STALE_TURN_MS, TRACE_HEARTBEAT_MS, acceptedEntry, isTyping, statusText, type Timers } from "../src/core.ts";
+import { PiMailbox, DRAFT_RECHECK_MS, STALE_TURN_MS, TRACE_HEARTBEAT_MS, TRACE_INPUT_MS, acceptedEntry, isTyping, statusText, type Timers } from "../src/core.ts";
 import { TRACE_LIMIT, Trace, inputKind } from "../src/trace.ts";
 import { parseReply } from "../src/ham.ts";
 import type { Call, ClaimBundle, Inspection, NativeMessage, UrgentItem } from "../src/types.ts";
@@ -384,7 +384,12 @@ test("a turn flag that outlives the turn is dropped after pi stays idle for STAL
 });
 
 test("only typing and paste count as input; mouse, focus and terminal replies do not", () => {
-  for (const data of ["a", "한", "\r", "\x1b[A", "\x1b[109;6u", "\x1b[200~paste\x1b[201~", "\x1b"]) expect(isTyping(data)).toBe(true);
+  for (const data of ["a", "한", "\r", "\x1b[A", "\x1b[109;6u", "\x1b[200~paste\x1b[201~", "\x1b",
+    "\x1b[97;1:1u", "\x1b[97;1:2u", "\x1b[97;5u", "\x1b[1;5A", "\x1b[3~"]) expect(isTyping(data)).toBe(true);
+  // A key release follows a press that was already counted where it was typed. One that arrives
+  // alone belongs to a shortcut another program handled (switching to this pane, for instance).
+  for (const data of ["\x1b[97;1:3u", "\x1b[97:65;2:3u", "\x1b[13;1:3u", "\x1b[97;1:3;97u", "\x1b[1;1:3A", "\x1b[3;1:3~",
+    "\x1b[57441;2:3u"]) expect(isTyping(data)).toBe(false);
   for (const data of ["\x1b[I", "\x1b[O", "\x1b[<0;10;5M", "\x1b[<32;11;5M\x1b[<0;11;5m", "\x1b[<64;3;3M", "\x1b[M !!",
     "\x1b[12;40R", "\x1b[?62;22c", "\x1b[>1;10;0c", "\x1b[?1u", "\x1b]11;rgb:0000/0000/0000\x07", "\x1bP>|kitty\x1b\\", ""])
     expect(isTyping(data)).toBe(false);
@@ -520,4 +525,78 @@ test("trace files stay bounded and never keep what was typed", () => {
   expect([inputKind("a"), inputKind("한"), inputKind("\r"), inputKind("pasted text"), inputKind("\x1b[200~secret\x1b[201~"),
     inputKind("\x1b[97;5u"), inputKind("\x1b[3~"), inputKind("\x1b[A"), inputKind("\x1b[?2026;2$y"), inputKind("\x1bx")])
     .toEqual(["text", "text", "control", "text", "paste", "csi-u", "csi-~", "\\u001b[A", "\\u001b[?2026;2$y", "escape(2)"]);
+});
+
+test("a pi process that has seen no input is woken at once; after /reload or typing the quiet time applies", async () => {
+  const waiting = () => inspection({ has_action: true, queued_total: 1, thresholds: { idle_minutes: 3, coalesce_seconds: 0, wakes_per_hour: 20, max_hop: 10 } });
+  // Started a moment ago, nobody typed: the mail that was waiting starts a turn right away.
+  const fresh = new Harness();
+  await fresh.mailbox.start(fresh.context, "startup");
+  fresh.state = waiting();
+  fresh.claims.push(bundle([THREAD_A]));
+  await fresh.kick();
+  expect(fresh.sent.length).toBe(1);
+  expect(fresh.claimCalls()[0]).toMatchObject({ wake: true });
+  const claimed = fresh.trace().find(line => line.event === "claimed")!;
+  expect(claimed).toMatchObject({ via: "wake", inputs: 0 });
+  expect(claimed.quiet_s).toBeUndefined();                // "no input yet", not "typed long ago"
+  expect(fresh.trace()[0]).toMatchObject({ event: "start", reason: "startup" });
+
+  // The same process once the user typed: the usual quiet time.
+  const typed = new Harness();
+  await typed.mailbox.start(typed.context, "startup");
+  typed.fired();
+  typed.type("h");
+  typed.state = waiting();
+  await typed.kick();
+  expect(typed.sent).toEqual([]);
+  expect(typed.timeouts[0]).toBeGreaterThan(170000);
+  expect(typed.trace().at(-1)).toMatchObject({ event: "wait", key: "input-quiet", inputs: 1, last_input: "text" });
+
+  // /reload, /new, /resume and /fork were just typed by the user.
+  for (const reason of ["reload", "new", "resume", "fork"]) {
+    const harness = new Harness();
+    await harness.mailbox.start(harness.context, reason);
+    harness.fired();
+    harness.state = waiting();
+    await harness.kick();
+    expect(harness.sent).toEqual([]);
+    expect(harness.timeouts[0]).toBeGreaterThan(170000);
+  }
+});
+
+test("the trace shows the typing that moved a wake further away, and what was typed before a delivery", async () => {
+  const harness = new Harness();
+  await harness.start();
+  harness.state = inspection({ has_action: true, queued_total: 1, thresholds: { idle_minutes: 3, coalesce_seconds: 0, wakes_per_hour: 20, max_hop: 10 } });
+  await harness.kick();
+  expect(harness.trace().at(-1)).toMatchObject({ event: "wait", key: "input-quiet", inputs: 0 });
+  const lines = harness.trace().length;
+
+  harness.clock += TRACE_INPUT_MS;
+  await harness.kick();                                   // the deadline came with nothing typed: nothing new to say
+  expect(harness.trace().length).toBe(lines);
+
+  harness.type("\x1b");                                   // Esc leaves no draft but restarts the quiet time
+  harness.type("\x1b[97;1:3u");                           // a stray key release does not
+  await harness.kick();
+  expect(harness.trace().at(-1)).toMatchObject({ event: "still", key: "input-quiet", inputs: 1, last_input: "escape(1)" });
+  harness.type("\r");
+  await harness.kick();                                   // not once per recheck while the user keeps typing
+  expect(harness.trace().length).toBe(lines + 1);
+
+  harness.claims.push({ ...bundle([THREAD_A]), via: "before_agent_start" });
+  harness.mailbox.input(harness.context);
+  await harness.mailbox.natural({ prompt: "." } as never, harness.context);
+  expect(harness.trace().find(line => line.event === "claimed")).toMatchObject({ via: "before_agent_start", inputs: 1, last_input: "control" });
+});
+
+test("mail behind a draft nobody touches is rechecked slowly, not every second", async () => {
+  const harness = new Harness();
+  await harness.start();
+  harness.fired();
+  harness.state = inspection({ has_action: true, queued_total: 1 });     // idle_minutes 0: the quiet time has passed
+  harness.editor = "draft";
+  await harness.kick();
+  expect(harness.timeouts).toEqual([DRAFT_RECHECK_MS]);
 });

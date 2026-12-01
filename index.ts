@@ -84,7 +84,7 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
     return mailCard(bundle, raw, options, visibleWidth);
   });
 
-  pi.on("session_start", (_event, ctx) => mailbox.start(ctx));
+  pi.on("session_start", (event, ctx) => mailbox.start(ctx, event.reason));
   pi.on("session_shutdown", (_event, ctx) => mailbox.shutdown(ctx));
   pi.on("session_info_changed", (_event, ctx) => mailbox.refresh(ctx));
   pi.on("input", (event, ctx) => { if (event.source !== "extension") mailbox.input(ctx); });
