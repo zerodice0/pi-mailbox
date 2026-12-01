@@ -4,7 +4,7 @@
 
 - **저장소:** `https://github.com/zerodice0/pi-mailbox`(공개, MIT)이며, 기준 branch는 `main`입니다.
 - **관리 주체:** **rogallyx**의 `~/workspace/development/pi-mailbox` 체크아웃과, 그 Herdr workspace에서 실행하는 pi 세션입니다. 이 세션이 저장소의 단일 조율자로서 이슈, branch, 병합, push를 맡습니다.
-- **다른 호스트:** Mac Studio, macbook-pro, winmini는 사용자 입장에서만 씁니다. 각 호스트의 `~/workspace/development/pi-mailbox`는 `pi install`로 연결되어 있으며, 이 체크아웃에서는 `git pull`만 합니다. 직접 수정하지 않습니다.
+- **다른 호스트:** Mac Studio, macbook-pro, winmini 등은 사용자 입장에서만 씁니다. pi 설정(`~/.pi/agent/settings.json`의 `packages`)에 `git:github.com/zerodice0/pi-mailbox`로 등록되어 있고, pi가 `~/.pi/agent/git/github.com/zerodice0/pi-mailbox`에 받아 둔 코드를 읽습니다. `pi update`로만 갱신하며 직접 수정하지 않습니다. rogallyx만 개발 기기라 관리 체크아웃을 로컬 경로로 설치해 씁니다.
 
 ## HAM과의 관계
 
@@ -16,19 +16,28 @@
 
 | 호스트 | pi-mailbox | HAM | Herdr pi 통합 |
 |---|---|---|---|
-| Mac Studio | `06d98f8`(`git pull`, 테스트 통과) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
-| macbook-pro | `06d98f8`(`git pull`, 테스트 통과) | `dc42031`(`ham rollout`) | v9 |
-| winmini | `06d98f8`(`git pull`, 테스트 통과) | `dc42031`(로컬 체크아웃) | v9 |
+| Mac Studio | `06d98f8`(git 소스, `pi update`) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
+| macbook-pro | `06d98f8`(git 소스, `pi update`) | `dc42031`(`ham rollout`) | v9 |
+| winmini | `06d98f8`(git 소스, `pi update`) | `dc42031`(로컬 체크아웃) | v9 |
 | rogallyx | `06d98f8`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
-| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `06d98f8` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `06d98f8` | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| winmax2 | `88a5fb7`(오프라인이라 `f03978c` 이후 미반영) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
+| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `06d98f8`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `06d98f8`(아직 로컬 클론 경로, `git pull`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| winmax2 | `88a5fb7`(아직 로컬 클론 경로, 오프라인이라 `f03978c` 이후 미반영) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
 
 - HAM 열은 2026-11-28에 확인한 값입니다. Mac Studio만 2026-12-01에 다시 확인했습니다.
 - pi는 확장 코드를 프로세스 시작과 `/reload` 때만 읽습니다. `/new`와 `/resume`은 이미 읽은 코드를 그대로 씁니다. `e0337c7`부터는 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 `updated on disk, /reload to use: pi-mailbox <읽은 commit>→<현재 commit>` 한 줄이 뜹니다. `src/updates.ts`는 pi-team의 `updates.ts`(`d8a2a95`)를 그대로 복사한 파일이며, 다른 pi 확장의 사본과 한 줄을 함께 씁니다. 고칠 점은 pi-team에서 고쳐 다시 복사합니다.
 - HAM `dc42031`부터 `pi_observed_idle`을 지원합니다. 이 HAM에서는 pi가 직접 확인한 idle로 깨우며, Herdr turn 상태를 보지 않습니다. 옛 HAM(Mac Studio)에서는 turn 상태로 판단합니다.
 - pi-mailbox는 HAM plugin root를 요청할 때마다 새로 찾으므로, HAM 갱신으로 root 경로가 바뀌어도 `/reload`가 필요하지 않습니다. pi-mailbox 자체를 갱신했을 때만 `/reload`가 필요합니다.
-- pi-mailbox 표의 commit은 각 호스트 체크아웃의 `HEAD`입니다. 관리 체크아웃에서 push한 뒤 다른 호스트에서 `git pull --ff-only`로 맞춥니다.
+- pi-mailbox 표의 commit은 각 호스트에서 pi가 읽는 코드의 기능 commit입니다(그 뒤의 이 문서 갱신 commit은 적지 않습니다).
+- **배포 절차(2026-12-01부터):**
+  1. 관리 체크아웃에서 commit하고 GitHub `main`에 push합니다.
+  2. 각 호스트에서 `pi update git:github.com/zerodice0/pi-mailbox`를 실행합니다. `pi update --extensions`는 설치된 pi-* 확장을 모두 갱신합니다. 의존성 설치도 pi가 합니다.
+     - macOS 호스트의 로그인 셸은 fish이므로 `ssh <host> 'bash -s' < script`로 보내고, 스크립트에서 PATH에 node(fnm)와 `/opt/homebrew/bin`(Linux는 `~/.local/bin`)을 넣습니다.
+     - EdgeDX 서버는 macbook-pro를 거쳐 같은 명령을 실행합니다.
+  3. `git -C ~/.pi/agent/git/github.com/zerodice0/pi-mailbox log --oneline -1`로 받은 commit을 확인합니다. 로드 경로까지 확인하려면 `(echo '{"id":"1","type":"get_commands"}'; sleep 10) | pi --mode rpc --no-session`에서 `mail` 명령의 `sourceInfo.path`를 봅니다.
+  4. 실행 중인 세션은 `/reload`해야 반영됩니다. 입력창 위의 갱신 알림 줄이 그 시점을 알려 줍니다.
+- 호스트의 `~/workspace/development/pi-mailbox` 클론은 남아 있지만 git 소스로 바꾼 호스트에서는 더는 읽히지 않습니다. 그 클론을 pull해도 배포되지 않습니다. EDX-DEV2와 winmax2는 아직 로컬 클론 경로를 쓰므로, git 소스로 바뀌기 전까지는 그 클론에서 `git pull --ff-only`를 실행합니다.
+- 여러 세션이 `/tmp`에 같은 이름의 스크립트를 쓰면 서로 덮어씁니다. 원격으로 보낼 스크립트는 `mktemp`로 만듭니다.
 - winmax2의 HAM은 git이 없는 ported 사본(`~/.config/herdr/plugins/ported/herdr.agent-messenger`)이라 `ham rollout`을 쓸 수 없습니다. ledger를 백업하고(`ledger.pre-dc42031.sqlite3`), `~/workspace/development/herdr-agent-labels`를 pull한 뒤 `.git`, `tests`, `docs`, `.agents`, `.claude`, `README*`를 빼고 같은 경로로 `rsync --delete`합니다. 경로가 그대로라 다른 호스트의 peer 등록은 바꾸지 않아도 되지만, winmax2 쪽의 macbook peer(`--ssh-alias macbook`)는 다시 등록해야 합니다. skill은 체크아웃에서 `python3 -m ham skill-installer install all`로 설치합니다.
 - EdgeDX 개발 서버 두 대는 macbook-pro의 HAM peer입니다(SSH 별칭은 macbook-pro 기준). 관리 체크아웃에서는 macbook-pro를 거쳐 접속합니다. HAM을 갱신할 때 이 두 서버도 함께 갱신해야 합니다. 갱신 전에는 HAM이 `a53a293`(schema 12)이라 pi-mailbox 등록이 `unsupported_client`로 계속 실패했습니다. 갱신 전 ledger 백업은 각 서버의 `ledger.pre-194be93.sqlite3`에 있습니다.
 - 모든 갱신 호스트의 HAM ledger는 schema 13입니다. HAM skill 사본도 갱신했습니다.

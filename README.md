@@ -35,11 +35,19 @@
 ## 설치
 
 ```sh
-git clone https://github.com/zerodice0/pi-mailbox ~/workspace/development/pi-mailbox
-pi install ~/workspace/development/pi-mailbox
+pi install git:github.com/zerodice0/pi-mailbox
 ```
 
-설치한 뒤에는 실행 중인 pi 세션에서 `/reload`를 실행하거나 세션을 다시 시작해야 적용됩니다.
+pi가 저장소를 `~/.pi/agent/git/github.com/zerodice0/pi-mailbox`에 받아 두고 거기서 확장을 읽습니다. 갱신할 때는 다음 중 하나를 실행합니다.
+
+```sh
+pi update --extensions                           # 설치한 확장을 모두 갱신
+pi update git:github.com/zerodice0/pi-mailbox    # 이 확장만 갱신
+```
+
+설치하거나 갱신한 뒤에는 실행 중인 pi 세션에서 `/reload`를 실행하거나 세션을 다시 시작해야 적용됩니다.
+
+코드를 고치려는 경우에만 저장소를 직접 받아 그 경로를 설치합니다(`git clone … && pi install <경로>`). 이때는 그 체크아웃의 파일이 그대로 읽힙니다.
 
 ## 사용법
 
@@ -72,7 +80,7 @@ pi install ~/workspace/development/pi-mailbox
 
 ### 갱신 알림
 
-pi는 확장 코드를 프로세스가 시작할 때와 `/reload`할 때만 읽습니다. `git pull`로 체크아웃을 갱신해도 실행 중인 세션은 옛 코드로 계속 동작하고, `/new`나 `/resume`으로도 바뀌지 않습니다. 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 다음 한 줄이 뜹니다. `/reload`를 실행하면 사라집니다.
+pi는 확장 코드를 프로세스가 시작할 때와 `/reload`할 때만 읽습니다. `pi update`(또는 개발 체크아웃의 `git pull`)로 코드를 갱신해도 실행 중인 세션은 옛 코드로 계속 동작하고, `/new`나 `/resume`으로도 바뀌지 않습니다. 설치된 코드가 세션이 읽은 commit보다 앞서면 입력창 위에 다음 한 줄이 뜹니다. `/reload`를 실행하면 사라집니다.
 
 ```
 updated on disk, /reload to use: pi-mailbox f03978c→e0337c7
