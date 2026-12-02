@@ -20,6 +20,19 @@ export interface InboxItem {
   message_id: string; thread_id: string; kind: string; urgency: Urgency | null; target_message_id: string | null;
   sender: string; subject: string; preview: string; state: string; created_at: number;
 }
+/**
+ * One message as the history tab and the reader show it, seen from this session. The waiting list
+ * only carries a short `preview`; `body` is the full text once it is known.
+ */
+export interface MailRecord {
+  message_id: string; thread_id: string; kind: string; urgency: Urgency | null; subject: string;
+  /** Addresses as the user knows them: `host/label`, a label, or `user@host`. */
+  sender: string; recipient: string;
+  direction: "in" | "out";
+  state: string; via: string | null; reply_to: string | null;
+  created_at: number; delivered_at: number | null; handled_at: number | null;
+  body?: string; preview?: string;
+}
 export interface Inspection {
   thresholds: Thresholds; role: "main" | "worker" | null; turn_state: string; wake_count: number;
   pending_claims: NativeClaim[]; has_action: boolean; coalesce_until: number; skip_input_quiet?: boolean;

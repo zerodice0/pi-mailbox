@@ -3,9 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BOARD_KEYS, BOTTOM, MailboxBoard, WIDTH, age, boardOptions, loadPosition, ordered, savePosition, who,
-  type BoardSnapshot } from "../src/board.ts";
+  type BoardSnapshot, type Tab } from "../src/board.ts";
+import { HISTORY_LIMIT, collectHistory, historyOf, mailRecord } from "../src/ham.ts";
+import { MailReader, READER_WIDTH, bodyRows, readerSize, type ReaderKey } from "../src/reader.ts";
 import { cardLines, mailCard, parseBundle } from "../src/card.ts";
-import type { InboxItem } from "../src/types.ts";
+import type { InboxItem, MailRecord } from "../src/types.ts";
 
 const strip = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const measure = (text: string) => [...strip(text)].length;
@@ -50,10 +52,11 @@ test("queue order puts cancel, amend, action, then FYI first; the detail follows
   const { board } = harness(items, { urgent: new Set(["message-3-0000", "message-4-0000"]) });
   const text = board.render(WIDTH).map(strip);
   expect(text[0]).toContain("4 queued · 2 urgent");
-  expect(text[2]).toMatch(/^│ › ✗ cancel sender-4 +body 4 +8m │$/);
+  expect(text[1]).toMatch(/^│ Inbox 4  ·  History +│$/);
+  expect(text[3]).toMatch(/^│ › ✗ cancel sender-4 +body 4 +8m │$/);
   expect(text.some(line => line.includes("✗ cancel from rogallyx/sender-4"))).toBe(true);
   expect(text.some(line => line.includes("↳ cancels message-"))).toBe(true);
-  board.handleMouse(mouse("press", 4, 10, 10));
+  board.handleMouse(mouse("press", 5, 10, 10));
   expect(board.render(WIDTH).map(strip).some(line => line.includes("● action from rogallyx/sender-2"))).toBe(true);
   board.handleMouse(mouse("wheel", 4, 10, 10, { wheelDelta: 3 }));
   expect(board.render(WIDTH).map(strip).some(line => line.includes("○ fyi from rogallyx/sender-1"))).toBe(true);
@@ -218,4 +221,285 @@ test("the panel redraws only when what it shows changes", () => {
   const kept = board.render(WIDTH);
   board.invalidate();
   expect(board.render(WIDTH)).toEqual(kept);
+});
+
+function mail(index: number, overrides: Partial<MailRecord> = {}): MailRecord {
+  return { message_id: `history-${index}-0000`, thread_id: `history-${index}-0000`, kind: "action", urgency: null, subject: "",
+    sender: `rogallyx/sender-${index}`, recipient: "rogallyx/me", direction: "in", state: "handled", via: "wake", reply_to: null,
+    created_at: NOW / 1000 - 3600 * index, delivered_at: null, handled_at: null, body: `history body ${index}`, ...overrides };
+}
+const at = (event: ReturnType<typeof mouse>, x: number) => ({ ...event, x }) as never;
+
+test("the History tab lists received and sent mail; clicks switch tabs, choose a row and open it in full", () => {
+  const opened: [Tab, string][] = [], tabs: Tab[] = [];
+  const state: BoardSnapshot = { backend: "ham", items: [item(1), item(2)], urgent: new Set(), processing: false };
+  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
+    requestRender: () => undefined, moved: () => undefined, now: () => NOW, open: (tab, id) => { opened.push([tab, id]); },
+    tabbed: tab => { tabs.push(tab); } });
+  let text = board.render(WIDTH).map(strip);
+  expect(text[1]).toMatch(/^│ Inbox 2  ·  History +│$/);
+  expect(text.some(line => line.includes("click to read in full"))).toBe(true);
+  expect(board.selection()).toEqual({ tab: "inbox", id: "message-2-0000" });
+
+  // Inbox: the first click on another row chooses it, a click on the chosen row or its detail opens it.
+  board.handleMouse(mouse("press", 4, 0, 0));
+  expect(opened).toEqual([]);
+  expect(board.selection().id).toBe("message-1-0000");
+  board.handleMouse(mouse("press", 4, 0, 0));
+  board.render(WIDTH);
+  board.handleMouse(mouse("press", 7, 0, 0));                          // a detail row
+  expect(opened).toEqual([["inbox", "message-1-0000"], ["inbox", "message-1-0000"]]);
+
+  // The History label switches; the history is asked for at that moment and shows as loading until it arrives.
+  board.handleMouse(at(mouse("press", 1, 0, 0), 16));
+  expect(tabs).toEqual(["history"]);
+  state.historyLoading = true;
+  expect(board.render(WIDTH).map(strip).join("\n")).toContain("Loading history…");
+  state.historyLoading = false;
+  state.history = [];
+  expect(board.render(WIDTH).map(strip).join("\n")).toContain("No mail yet");
+  state.historyError = "ledger_busy";
+  expect(board.render(WIDTH).map(strip).join("\n")).toContain("History unavailable");
+
+  state.historyError = undefined;
+  state.history = [mail(1, { subject: "newest subject" }), mail(2, { direction: "out", sender: "rogallyx/me", recipient: "winmini/blue-owl", kind: "fyi", state: "delivered", via: null }),
+    mail(3, { urgency: "cancel" })];
+  text = board.render(WIDTH).map(strip);
+  expect(text.every(line => measure(line) === WIDTH)).toBe(true);
+  expect(text[3]).toMatch(/^│ › ← sender-1 +newest subject +1h │$/);
+  expect(text[4]).toMatch(/^│   → blue-owl +history body 2 +2h │$/);
+  expect(text.some(line => line.includes("← action from rogallyx/sender-1"))).toBe(true);
+  expect(text.some(line => line.includes("handled via wake · 1h"))).toBe(true);
+
+  board.handleMouse(mouse("wheel", 4, 0, 0, { wheelDelta: 1 }));
+  text = board.render(WIDTH).map(strip);
+  expect(text.some(line => line.includes("→ fyi to winmini/blue-owl"))).toBe(true);
+  expect(text.some(line => line.includes("delivered · 2h"))).toBe(true);
+  board.handleMouse(mouse("press", 4, 0, 0));                          // the chosen row
+  expect(opened.at(-1)).toEqual(["history", "history-2-0000"]);
+
+  // Each tab keeps its own choice; the Inbox label switches back without asking for anything.
+  board.handleMouse(at(mouse("press", 1, 0, 0), 3));
+  expect(board.selection()).toEqual({ tab: "inbox", id: "message-1-0000" });
+  expect(tabs).toEqual(["history", "inbox"]);
+  board.showTab("history");
+  expect(board.selection()).toEqual({ tab: "history", id: "history-2-0000" });
+});
+
+test("the reader shows a message in full, scrolls, steps through its list and closes", async () => {
+  let closed = 0, renders = 0, measured = 0;
+  const long = Array.from({ length: 60 }, (_, index) => index === 30 ? "" : `line ${index} of the body`).join("\n");
+  const overlay = { width: READER_WIDTH };
+  const terminal = { columns: 120, rows: 40 };
+  const reader = new MailReader({ items: [mail(1, { subject: "long one", body: long, reply_to: "parent-0-0000", thread_id: "thread-0-0000" }),
+    mail(2, { direction: "out", body: "short\x1b]0;evil\x07\ttabbed" })], index: 0, label: "history", backend: "ham", overlay,
+    terminal: () => terminal, measure: text => { measured++; return measure(text); }, matches: (data, key) => data === key,
+    requestRender: () => { renders++; }, close: () => { closed++; }, now: () => NOW });
+  const size = readerSize(terminal.columns, terminal.rows);
+  expect(size).toEqual({ width: 100, body: 26 });
+  let lines = reader.render(size.width);
+  let text = lines.map(strip);
+  expect(text.every(line => measure(line) === size.width)).toBe(true);
+  expect(text[0]).toMatch(/^╭─ mail 1\/2 ─+ history · HAM ─╮$/);
+  expect(text[1]).toContain("● action  from rogallyx/sender-1");
+  expect(text[2]).toContain("to rogallyx/me  received · handled via wake");
+  expect(text[3]).toContain("· 1h · replies to parent-0 · thread thread-0");
+  expect(text[4]).toContain("long one");
+  expect(text.filter(line => line.includes("of the body")).length).toBe(26);
+  expect(text.at(-2)).toMatch(/↑↓ scroll · ←→ other mail · esc close +1–26 of 60 │$/);
+
+  const cost = measured;
+  expect(reader.render(size.width)).toBe(lines);                       // an unchanged frame is not drawn again
+  expect(measured).toBe(cost);
+
+  const press = (key: ReaderKey) => { reader.handleInput(key); return reader.render(size.width).map(strip); };
+  expect(press("down").at(-2)).toContain("2–27 of 60");
+  expect(press("pageDown").at(-2)).toContain("27–52 of 60");
+  text = press("end");
+  expect(text.at(-2)).toContain("35–60 of 60");
+  expect(text.some(line => line.includes("line 59 of the body"))).toBe(true);
+  expect(press("down").at(-2)).toContain("35–60 of 60");               // clamped at the end
+  expect(press("home").at(-2)).toContain("1–26 of 60");
+  reader.handleMouse(mouse("wheel", 5, 0, 0, { wheelDelta: 1 }) as never);
+  expect(reader.render(size.width).map(strip).at(-2)).toContain("4–29 of 60");
+
+  text = press("right");                                               // the next message starts at its top
+  expect(text[0]).toContain("mail 2/2");
+  expect(text[2]).toContain("sent · handled");
+  expect(text.some(line => line.includes("short ]0;evil   tabbed"))).toBe(true);   // control characters never reach the terminal
+  expect(reader.render(size.width).join("")).not.toContain("\x1b]0");
+  expect(text.at(-2)).toMatch(/│ ←→ other mail · esc close +│$/);
+  expect(press("right")[0]).toContain("mail 2/2");
+  expect(press("left")[0]).toContain("mail 1/2");
+  reader.handleInput("x");                                             // other keys do nothing; the reader is modal
+  expect(closed).toBe(0);
+  reader.handleInput("escape");
+  expect(closed).toBe(1);
+
+  // A smaller terminal narrows the overlay on the next frame.
+  terminal.columns = 60; terminal.rows = 20;
+  const before = renders;
+  reader.render(size.width);
+  expect(overlay.width).toBe(56);
+  expect(renders).toBe(before + 1);
+  expect(reader.render(56).map(strip).every(line => measure(line) === 56)).toBe(true);
+  expect(bodyRows("a\r\n\n\nb\n\n", 20, measure)).toEqual(["a", "", "", "b"]);
+});
+
+test("the reader loads the full text of waiting mail and says so when it cannot", async () => {
+  let resolve!: (value: MailRecord | undefined) => void, renders = 0;
+  const asked: string[] = [];
+  const waiting = (index: number): MailRecord => ({ ...mail(index, { state: "queued", via: null, subject: "kept subject" }), body: undefined, preview: `preview ${index}…` });
+  const reader = new MailReader({ items: [waiting(1), waiting(2)], index: 0, label: "waiting", backend: "local", overlay: {},
+    load: item => { asked.push(item.message_id); return item.message_id.startsWith("history-1") ? new Promise(done => { resolve = done; }) : Promise.reject(new Error("mailbox: cli_timeout: child exceeded")); },
+    terminal: () => ({ columns: 120, rows: 40 }), measure, matches: (data, key) => data === key, requestRender: () => { renders++; },
+    close: () => undefined, now: () => NOW });
+  let text = reader.render(100).map(strip).join("\n");
+  expect(text).toContain("waiting · local");
+  expect(text).toContain("preview 1…");
+  expect(text).toContain("Loading the full text…");
+  reader.render(100);
+  expect(asked).toEqual(["history-1-0000"]);                           // asked once, not per frame
+  resolve({ ...mail(1, { state: "queued", via: null, subject: "" }), body: "the whole text\nsecond line" });
+  await new Promise(done => setTimeout(done, 0));
+  expect(renders).toBeGreaterThan(0);
+  text = reader.render(100).map(strip).join("\n");
+  expect(text).toContain("the whole text");
+  expect(text).toContain("second line");
+  expect(text).toContain("kept subject");
+  expect(text).not.toContain("Loading");
+
+  reader.handleInput("right");
+  await new Promise(done => setTimeout(done, 0));
+  text = reader.render(100).map(strip).join("\n");
+  expect(text).toContain("preview 2…");
+  expect(text).toContain("The full text could not be loaded: mailbox: cli_timeout: child exceeded");
+  reader.handleInput("left"); reader.handleInput("right");
+  expect(asked).toEqual(["history-1-0000", "history-2-0000"]);
+});
+
+test("HAM thread rows become this terminal's history: both directions, newest first, others left out", () => {
+  const context = (terminal: string, host = "rogallyx") => JSON.stringify({ agent_id: "a", host, terminal_id: terminal });
+  const threads = [
+    { thread_id: "t1", subject: "idle wake", messages: [
+      { message_id: "m1", thread_id: "t1", sender: "agent-1", sender_label: "orange-horse", sender_context: context("term_me"), kind: "action",
+        urgency: null, body: "request", created_at: 100, recipient_address: "rogallyx/red-tiger", recipient_terminal_id: "term_other",
+        state: "handled", via: "before_agent_start", reply_to: null, delivered_at: 110, handled_at: 120 },
+      { message_id: "m2", thread_id: "t1", sender: "agent-2", sender_label: "red-tiger", sender_context: context("term_other"), kind: "fyi",
+        urgency: null, body: "reply", created_at: 200, recipient_address: "rogallyx/orange-horse", recipient_terminal_id: "term_me",
+        state: "delivered", via: "wake", reply_to: "m1", delivered_at: 210, handled_at: null }] },
+    { thread_id: "t2", subject: "someone else", messages: [
+      { message_id: "m3", thread_id: "t2", sender: "agent-3", sender_label: "blue-wolf", sender_context: context("term_x"), kind: "action",
+        urgency: null, body: "not ours", created_at: 300, recipient_address: "rogallyx/red-tiger", recipient_terminal_id: "term_other", state: "queued" }] },
+    { thread_id: "t3", subject: "", messages: [
+      { message_id: "m4", thread_id: "t3", sender: "user@rogallyx", sender_label: "user@rogallyx", sender_context: "{broken", kind: "action",
+        urgency: "amend", body: "from the user", created_at: 400, recipient_address: "rogallyx/orange-horse", recipient_terminal_id: "term_me", state: "queued" }] },
+  ];
+  const history = historyOf(threads, "term_me");
+  expect(history.map(item => [item.message_id, item.direction, item.sender, item.recipient, item.subject, item.state, item.via])).toEqual([
+    ["m4", "in", "user@rogallyx", "rogallyx/orange-horse", "", "queued", null],
+    ["m2", "in", "rogallyx/red-tiger", "rogallyx/orange-horse", "idle wake", "delivered", "wake"],
+    ["m1", "out", "rogallyx/orange-horse", "rogallyx/red-tiger", "idle wake", "handled", "before_agent_start"]]);
+  expect(history[0]).toMatchObject({ urgency: "amend", body: "from the user", reply_to: null, delivered_at: null });
+  expect(history[1]).toMatchObject({ reply_to: "m1", delivered_at: 210, handled_at: null });
+  // `inbox read --verbose` gives the same row shape for one waiting message.
+  expect(mailRecord({ ...threads[0].messages[1], sender: "rogallyx/red-tiger" }, "term_me")).toMatchObject({ sender: "rogallyx/red-tiger", direction: "in", body: "reply" });
+});
+
+test("a row stays where it was clicked: the list only scrolls when the chosen row would leave it", () => {
+  const opened: string[] = [];
+  const items = Array.from({ length: 9 }, (_, index) => item(index + 1));     // listed oldest first: message-9 … message-1
+  const state: BoardSnapshot = { backend: "ham", items, urgent: new Set(), processing: false };
+  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
+    requestRender: () => undefined, moved: () => undefined, now: () => NOW, open: (_tab, id) => { opened.push(id); } });
+  const rows = () => board.render(WIDTH).map(strip).slice(3, 9).map(line => /sender-(\d)/.exec(line)?.[1]).join("");
+  expect(rows()).toBe("987654");
+  board.handleMouse(mouse("press", 8, 0, 0));                           // the sixth row: message-4
+  expect(board.selection().id).toBe("message-4-0000");
+  expect(rows()).toBe("987654");                                        // nothing moved under the pointer
+  board.handleMouse(mouse("press", 8, 0, 0));                           // the same spot opens the same message
+  expect(opened).toEqual(["message-4-0000"]);
+
+  board.handleMouse(mouse("press", 9, 0, 0));                           // the "+3 more" row and the blank rows do nothing
+  board.handleMouse(mouse("press", 2, 0, 0));
+  expect(opened.length).toBe(1);
+  expect(board.selection().id).toBe("message-4-0000");
+
+  board.handleMouse(mouse("wheel", 5, 0, 0, { wheelDelta: 1 }));        // past the last listed row: the window follows
+  expect(rows()).toBe("876543");
+  board.handleMouse(mouse("wheel", 5, 0, 0, { wheelDelta: -1 }));       // back inside it: the window stays
+  expect(rows()).toBe("876543");
+  for (let step = 0; step < 6; step++) board.handleMouse(mouse("wheel", 5, 0, 0, { wheelDelta: -1 }));
+  expect(rows()).toBe("987654");
+  expect(board.selection().id).toBe("message-9-0000");
+});
+
+test("text from other processes never carries control characters to the terminal", () => {
+  const evil = "host/ev\x1b]0;title\x07il\x1b[2J";
+  const escapes = (lines: string[]) => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");     // what is left after our own colours
+  const state: BoardSnapshot = { backend: "ham", items: [item(1, { sender: evil, subject: "sub\x1bject", preview: "pre\x07view" })],
+    urgent: new Set(), processing: false, history: [mail(1, { sender: evil, recipient: evil, state: "hand\x1b[31mled", via: "wa\x07ke", subject: "s\x1b" })] };
+  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
+    requestRender: () => undefined, moved: () => undefined, now: () => NOW });
+  expect(escapes(board.render(WIDTH))).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  board.showTab("history");
+  const history = board.render(WIDTH);
+  expect(escapes(history)).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  expect(history.every(line => measure(line.replace(/[\x00-\x1f]/g, "")) >= WIDTH)).toBe(true);
+  const reader = new MailReader({ items: state.history!, index: 0, label: "history", backend: "ham", overlay: {},
+    terminal: () => ({ columns: 120, rows: 40 }), measure, matches: (data, key) => data === key, requestRender: () => undefined,
+    close: () => undefined, now: () => NOW });
+  expect(escapes(reader.render(100))).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  // HAM rows are cleaned as they become records.
+  const record = mailRecord({ message_id: "m\x1b1", sender: "agent", sender_label: "la\x07bel", sender_context: { host: "ho\x1bst", terminal_id: "t" },
+    recipient_address: "a/b\x1b[0m", state: "que\x00ued", via: "wa\x1bke", body: "kept\x1bas is" }, "me");
+  expect([record.message_id, record.sender, record.recipient, record.state, record.via]).toEqual(["m 1", "ho st/la bel", "a/b [0m", "que ued", "wa ke"]);
+});
+
+test("the history tab says when a refresh failed, redraws when a message's state changes, and scrolling the reader does not wrap again", () => {
+  const state: BoardSnapshot = { backend: "ham", items: [], urgent: new Set(), processing: false, history: [mail(1, { state: "delivered" })] };
+  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
+    requestRender: () => undefined, moved: () => undefined, now: () => NOW, tab: "history" });
+  const first = board.render(WIDTH);
+  expect(board.render(WIDTH)).toBe(first);
+  state.history = [mail(1, { state: "handled" })];
+  expect(board.render(WIDTH).map(strip).join("\n")).toContain("handled via wake");
+  state.historyError = "ledger_busy";
+  const text = board.render(WIDTH).map(strip).join("\n");
+  expect(text).toContain("refresh failed: ledger_busy");
+  expect(text).toContain("history body 1");                             // the earlier list stays
+
+  let measured = 0;
+  const long = Array.from({ length: 200 }, (_, index) => `line ${index} `.repeat(12)).join("\n");
+  const reader = new MailReader({ items: [mail(1, { body: long, urgency: "amend", reply_to: "target-0-0000" }), { ...mail(2), body: undefined, preview: "p" }],
+    index: 0, label: "history", backend: "ham", overlay: {}, terminal: () => ({ columns: 120, rows: 40 }),
+    measure: value => { measured++; return measure(value); }, matches: (data, key) => data === key, requestRender: () => undefined,
+    close: () => undefined, now: () => NOW });
+  expect(reader.render(100).map(strip)[3]).toContain("adds to target-0");
+  const wrapCost = measured;
+  reader.handleInput("down");
+  reader.render(100);
+  const scrollCost = measured - wrapCost;
+  expect(scrollCost).toBeLessThan(wrapCost / 10);                       // only the visible rows are drawn again
+  // Without a loader the reader says so instead of waiting forever.
+  reader.handleInput("right");
+  expect(reader.render(100).map(strip).join("\n")).toContain("The full text could not be loaded: this session has no mailbox to read it from");
+});
+
+test("HAM history follows thread pages until this terminal has enough messages or the pages end", async () => {
+  const row = (id: number) => ({ message_id: `m${id}`, thread_id: `t${id}`, sender: "a", sender_label: "peer", sender_context: "{}", kind: "fyi",
+    body: "b", created_at: id, recipient_address: "h/me", recipient_terminal_id: "term_me", state: "handled" });
+  const pageOf = (from: number, count: number, next?: string) => ({ threads: Array.from({ length: count }, (_, index) => ({ thread_id: `t${from + index}`, subject: "", messages: [row(from + index)] })), next_cursor: next });
+  const cursors: (string | undefined)[] = [];
+  const pages: Record<string, unknown> = { start: pageOf(300, 40, "c1"), c1: pageOf(200, 40, "c2"), c2: pageOf(100, 40, "c3"), c3: pageOf(0, 40) };
+  const fetch = async (cursor: string | undefined) => { cursors.push(cursor); return pages[cursor ?? "start"]; };
+  const all = await collectHistory("term_me", fetch);
+  expect(cursors).toEqual([undefined, "c1", "c2"]);                     // three pages reach the limit
+  expect(all.length).toBe(HISTORY_LIMIT);
+  expect([all[0].message_id, all.at(-1)!.message_id]).toEqual(["m339", "m120"]);   // newest first; the oldest are dropped
+
+  cursors.length = 0;
+  expect((await collectHistory("term_me", async cursor => { cursors.push(cursor); return pageOf(1, 3); })).length).toBe(3);
+  expect(cursors).toEqual([undefined]);                                 // no cursor: no second request
+  expect(await collectHistory("term_other", async () => pageOf(1, 3))).toEqual([]);
 });

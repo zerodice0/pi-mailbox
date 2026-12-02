@@ -17,7 +17,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_THRESHOLDS, ReceiverError, type Call, type ClaimBundle, type InboxItem, type Inspection,
+import { DEFAULT_THRESHOLDS, ReceiverError, type Call, type ClaimBundle, type InboxItem, type Inspection, type MailRecord,
   type NativeAgent, type NativeClaim, type Operation, type ReceiverReplies, type Registration, type Request,
   type Thresholds, type Urgency, type UrgentItem } from "./types.ts";
 
@@ -134,6 +134,17 @@ function fitRows(rows: StoredMessage[], trigger?: string): StoredMessage[] {
 /** Oldest first; on a timestamp tie an original precedes its own reply/amend/cancel. */
 const order = (a: StoredMessage, b: StoredMessage) => a.created_at - b.created_at ||
   (a.reply_to === b.message_id ? 1 : b.reply_to === a.message_id ? -1 : 0) || a.message_id.localeCompare(b.message_id);
+
+/** A locally stored message as the history tab and the reader show it to `agentId`. */
+export function localRecord(message: StoredMessage, agentId: string): MailRecord {
+  return {
+    message_id: message.message_id, thread_id: message.thread_id, kind: message.kind, urgency: message.urgency, subject: message.subject,
+    sender: message.sender_label, recipient: message.recipient_label,
+    direction: message.sender === agentId && message.recipient !== agentId ? "out" : "in",
+    state: message.state, via: message.via, reply_to: message.reply_to, created_at: message.created_at,
+    delivered_at: message.delivered_at, handled_at: message.handled_at, body: message.body,
+  };
+}
 
 export interface LocalOptions {
   root?: string; host?: string; pid?: number; now?: () => number; alive?: (pid: number) => boolean;
@@ -318,6 +329,12 @@ export class LocalMailbox {
   /** Messages a sender has sent (for /mail sent and amend/cancel lookups). */
   sent(senderId: string, limit = 20): StoredMessage[] {
     return this.list<StoredMessage>("messages").filter(message => message.sender === senderId).sort(order).slice(-limit);
+  }
+
+  /** Retained mail an agent received or sent, newest first (view only). */
+  history(agentId: string, limit = 100): StoredMessage[] {
+    return this.list<StoredMessage>("messages").filter(message => message.recipient === agentId || message.sender === agentId)
+      .sort(order).reverse().slice(0, limit);
   }
 
   /** View-only inbox (queued/delivering/delivered unless `all`). Never acknowledges. */

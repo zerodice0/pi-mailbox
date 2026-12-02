@@ -7,8 +7,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { ReceiverError, type Inspection, type NativeClaim, type Operation, type ReceiverReplies, type Request,
-  type Urgency } from "./types.ts";
+import { ReceiverError, type Inspection, type MailRecord, type NativeAgent, type NativeClaim, type Operation,
+  type ReceiverReplies, type Request, type Urgency } from "./types.ts";
 
 export function record(value: unknown): Request {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid HAM JSON object");
@@ -186,6 +186,86 @@ export async function findRoot(): Promise<string> {
   await access(path.join(root, "ham", "__init__.py"));
   await access(path.join(root, "herdr-plugin.toml"));
   return root;
+}
+
+// ---- view-only reads for the history tab and the reader -----------------------------------------
+/** Display fields: a missing or odd value shows as empty instead of failing the whole view. */
+const soft = (value: unknown) => typeof value === "string" ? value : "";
+/** Labels, states and IDs on one line without control characters; bodies and subjects are cleaned where they are drawn. */
+const plain = (value: unknown) => soft(value).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").trim();
+const seconds = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+const urgencyOf = (value: unknown): Urgency | null => value === "amend" || value === "cancel" ? value : null;
+
+/** A ledger message row (from `mail threads` or `inbox read --verbose`) as this terminal sees it. */
+export function mailRecord(row: Record<string, unknown>, terminal: string, subject = ""): MailRecord {
+  let context: Record<string, unknown> = {};
+  try { context = record(typeof row.sender_context === "string" ? JSON.parse(row.sender_context) : row.sender_context ?? {}); }
+  catch { /* an unreadable context only costs the host prefix */ }
+  const label = soft(row.sender_label) || soft(row.sender);
+  const sender = soft(row.sender).includes("/") ? soft(row.sender)
+    : label.includes("@") || label.includes("/") || !soft(context.host) ? label : `${soft(context.host)}/${label}`;
+  return {
+    message_id: plain(row.message_id), thread_id: plain(row.thread_id), kind: plain(row.kind) || "fyi", urgency: urgencyOf(row.urgency),
+    subject: soft(row.subject) || subject, sender: plain(sender), recipient: plain(row.recipient_address),
+    direction: soft(row.recipient_terminal_id) !== terminal && soft(context.terminal_id) === terminal ? "out" : "in",
+    state: plain(row.state), via: plain(row.via) || null, reply_to: plain(row.reply_to) || plain(row.target_message_id) || null,
+    created_at: seconds(row.created_at) ?? 0, delivered_at: seconds(row.delivered_at), handled_at: seconds(row.handled_at),
+    body: soft(row.body),
+  };
+}
+
+/** The messages of retained threads that this terminal sent or received, newest first. */
+export function historyOf(threads: readonly unknown[], terminal: string): MailRecord[] {
+  const out: MailRecord[] = [];
+  for (const entry of threads) {
+    const thread = record(entry);
+    for (const item of array(thread.messages)) {
+      const row = record(item);
+      let sent = false;
+      try { sent = record(typeof row.sender_context === "string" ? JSON.parse(row.sender_context) : row.sender_context ?? {}).terminal_id === terminal; }
+      catch { /* not ours */ }
+      if (row.recipient_terminal_id === terminal || sent) out.push(mailRecord(row, terminal, soft(thread.subject)));
+    }
+  }
+  return out.sort((a, b) => b.created_at - a.created_at);
+}
+
+const HISTORY_PAGE = 40;
+const HISTORY_PAGES = 3;
+export const HISTORY_LIMIT = 100;
+const cli = (cwd: string, ...args: string[]) => ["-m", "ham", "--cwd", cwd, "cli", ...args];
+
+/**
+ * This session's retained mail in both directions. `mail threads` lists the repository's threads
+ * without changing any delivery state; the pages are followed until enough of this terminal's
+ * messages are found.
+ */
+export async function hamHistory(agent: NativeAgent, cwd: string): Promise<MailRecord[]> {
+  const root = await findRoot();
+  const python = process.env.HERDR_AGENT_PYTHON || "python3";
+  return collectHistory(agent.terminal_id, cursor => runJSON("history", python,
+    cli(cwd, "mail", "threads", "--limit", String(HISTORY_PAGE), ...(cursor ? ["--cursor", cursor] : [])), undefined, root));
+}
+/** Follow thread pages until enough of this terminal's messages are found, the pages end, or the page limit is reached. */
+export async function collectHistory(terminal: string, page: (cursor: string | undefined) => Promise<unknown>): Promise<MailRecord[]> {
+  const found: MailRecord[] = [];
+  let cursor: string | undefined;
+  for (let pages = 0; pages < HISTORY_PAGES && found.length < HISTORY_LIMIT; pages++) {
+    const reply = record(await page(cursor));
+    found.push(...historyOf(array(reply.threads), terminal));
+    cursor = soft(reply.next_cursor) || undefined;
+    if (!cursor) break;
+  }
+  return found.sort((a, b) => b.created_at - a.created_at).slice(0, HISTORY_LIMIT);
+}
+
+/** One message of this terminal's mailbox in full. `inbox read` never acknowledges delivery. */
+export async function hamMessage(agent: NativeAgent, id: string, cwd: string): Promise<MailRecord | undefined> {
+  const root = await findRoot();
+  const reply = record(await runJSON("read", process.env.HERDR_AGENT_PYTHON || "python3",
+    cli(cwd, "inbox", "read", "--message", id, "--verbose"), undefined, root));
+  const row = array(reply.messages)[0];
+  return row === undefined ? undefined : mailRecord(record(row), agent.terminal_id);
 }
 
 export async function callReceiver<O extends Operation>(operation: O, data: Request): Promise<ReceiverReplies[O]> {

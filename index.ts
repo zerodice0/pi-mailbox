@@ -16,20 +16,23 @@ import { BOARD_KEYS } from "./src/board.ts";
 import { watchUpdates } from "./src/updates.ts";
 import { mailCard, parseBundle } from "./src/card.ts";
 import { PiMailbox, type Backend } from "./src/core.ts";
-import { callReceiver, hamAvailable, insideHerdr } from "./src/ham.ts";
-import { LocalMailbox, type Sender, type StoredMessage } from "./src/local.ts";
+import { callReceiver, hamAvailable, hamHistory, hamMessage, insideHerdr } from "./src/ham.ts";
+import { LocalMailbox, localRecord, type Sender, type StoredMessage } from "./src/local.ts";
 
 type Reply = { content: { type: "text"; text: string }[]; details: Record<string, unknown> };
 const reply = (value: unknown): Reply =>
   ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], details: {} });
 
-export const hamBackend: Backend = { name: "ham", client: "pi", call: callReceiver, eligible: insideHerdr };
+export const hamBackend: Backend = { name: "ham", client: "pi", call: callReceiver, eligible: insideHerdr,
+  history: hamHistory, message: hamMessage };
 
 export function localBackend(local: () => LocalMailbox): Backend {
   return {
     name: "local", client: "pi",
     call: (operation, data) => local().call(operation, data),
     eligible: () => true,
+    history: async agent => local().history(agent.agent_id).map(message => localRecord(message, agent.agent_id)),
+    message: async (agent, id) => local().read(agent.agent_id, { message_id: id }).map(message => localRecord(message, agent.agent_id))[0],
     registration: (ctx, pi) => ({
       agent_id: ctx.sessionManager.getSessionId(),
       alias: pi.getSessionName() || path.basename(ctx.cwd || "") || "pi",
@@ -52,8 +55,11 @@ function line(message: StoredMessage): string {
 }
 
 const USAGE = [
-  "/mail, alt+m, ctrl+shift+m    toggle this session's mailbox panel (view only; drag its title to move)",
+  "/mail, alt+m, ctrl+shift+m    toggle this session's mailbox panel (view only; drag its title to move,",
+  "                              click a tab to switch, click the chosen row or its detail to read it in full)",
   "/mail board [on|off|reset]    show, hide, or move the panel back above the editor",
+  "/mail history                 show the panel on its History tab (mail this session received and sent)",
+  "/mail read [id]               read a message in full: the chosen one, or the one whose ID starts with <id>",
   "/mail why                     why queued mail is or is not being processed right now",
   "/mail agents                  list pi sessions you can address",
   "/mail send <to> [--fyi] <text>  queue mail for another pi session (as the user)",
@@ -106,8 +112,8 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
   });
 
   // The board stays open until hidden; awaiting it would hold pi's command queue the whole time.
-  function openBoard(ctx: ExtensionContext, action?: "toggle" | "on" | "off" | "reset"): void {
-    mailbox.showMailbox(ctx, action).catch(error => ctx.ui.notify(`mailbox board: ${String(error)}`, "error"));
+  function openBoard(ctx: ExtensionContext, action?: "toggle" | "on" | "off" | "reset", tab?: "inbox" | "history"): void {
+    mailbox.showMailbox(ctx, action, tab).catch(error => ctx.ui.notify(`mailbox board: ${String(error)}`, "error"));
   }
 
   async function command(args: string, ctx: ExtensionContext): Promise<void> {
@@ -121,6 +127,9 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
       openBoard(ctx, action);
       return;
     }
+    if (verb === "history" || verb === "inbox") { openBoard(ctx, "on", verb); return; }
+    // Looking the message up may ask the backend; the reader itself is never awaited.
+    if (verb === "read") return mailbox.read(ctx, rest[0]);
     if (verb === "help") return notify(USAGE);
     if (verb === "why") return notify(await mailbox.explain(ctx));
     if (kind === "ham")

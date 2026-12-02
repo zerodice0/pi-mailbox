@@ -600,3 +600,90 @@ test("mail behind a draft nobody touches is rechecked slowly, not every second",
   await harness.kick();
   expect(harness.timeouts).toEqual([DRAFT_RECHECK_MS]);
 });
+
+test("the history is fetched for this session on request, shown through the snapshot, and its failure is said", async () => {
+  const harness = new Harness();
+  await harness.start();
+  const record = (id: string) => ({ message_id: id, thread_id: id, kind: "action", urgency: null, subject: "", sender: "host/a", recipient: "host/b",
+    direction: "in" as const, state: "handled", via: "wake", reply_to: null, created_at: 1, delivered_at: 2, handled_at: 3, body: "text" });
+  const asked: unknown[] = [];
+  let fail = false;
+  Object.assign(Reflect.get(harness.mailbox, "backend"), {
+    history: async (agent: unknown, cwd: string) => { asked.push([agent, cwd]); if (fail) throw new Error("mailbox: cli_timeout: late\x07"); return [record("m-2"), record("m-1")]; } });
+  expect(harness.mailbox.snapshot().history).toBeUndefined();
+  const calls = harness.operations().length;
+  await harness.mailbox.loadHistory(harness.context);
+  expect(asked).toEqual([[AGENT, harness.directory]]);
+  expect(harness.mailbox.snapshot()).toMatchObject({ history: [{ message_id: "m-2" }, { message_id: "m-1" }], historyLoading: false });
+  // Viewing never claims, acknowledges or releases anything.
+  expect(harness.operations().slice(calls).filter(operation => operation !== "register")).toEqual([]);
+
+  fail = true;
+  await harness.mailbox.loadHistory(harness.context);
+  const failed = harness.mailbox.snapshot();
+  expect(failed.historyError).toBe("mailbox: cli_timeout: late ");
+  expect(failed.history?.length).toBe(2);                 // what was shown stays until a fetch succeeds
+
+  // /mail read with an ID nobody has: the history is consulted, then the user is told.
+  fail = false;
+  harness.notes.length = 0;
+  await harness.mailbox.read(harness.context, "zzzz");
+  expect(harness.notes).toEqual(["No mail in this session's mailbox matches zzzz."]);
+  harness.mode = "json";
+  await harness.mailbox.read(harness.context, "m-1");
+  expect(harness.notes.at(-1)).toBe("The mailbox reader needs interactive mode.");
+});
+
+test("/mail read finds its message: by ID in the waiting mail then the history, else the first waiting, else the newest", async () => {
+  const harness = new Harness();
+  await harness.start();
+  const record = (id: string) => ({ message_id: id, thread_id: id, kind: "action", urgency: null, subject: "", sender: "host/a", recipient: "host/b",
+    direction: "in" as const, state: "handled", via: "wake", reply_to: null, created_at: 1, delivered_at: 2, handled_at: 3, body: "text" });
+  let fetches = 0, release: () => void = () => undefined, hold = false;
+  Object.assign(Reflect.get(harness.mailbox, "backend"), { history: async () => {
+    fetches++;
+    if (hold) await new Promise<void>(done => { release = done; });
+    return [record("hist-2"), record("hist-1")];
+  } });
+  const waiting = (id: string, urgency: "amend" | null = null) => ({ message_id: id, thread_id: id, kind: "action", urgency,
+    target_message_id: urgency ? "target-1" : null, sender: "host/a", subject: "s", preview: "p", state: "queued", created_at: urgency ? 5 : 9 });
+  Object.assign(harness.mailbox, { state: inspection({ queued_total: 2, has_action: true, inbox: [waiting("wait-1"), waiting("wait-2", "amend")] }) });
+  const where = async (reference?: string) => {
+    const found = await harness.mailbox.locate(harness.context, reference);
+    return found && [found.tab, found.list[found.index].message_id, found.list.length];
+  };
+  expect(await where()).toEqual(["inbox", "wait-2", 2]);                // the panel's order: the amend first
+  expect(fetches).toBe(0);                                              // waiting mail needs no history
+  expect(await where("wait-1")).toEqual(["inbox", "wait-1", 2]);
+  const found = await harness.mailbox.locate(harness.context, "wait-2");
+  expect(found?.list[found.index]).toMatchObject({ reply_to: "target-1", preview: "p", direction: "in" });
+  expect(found?.list[found.index].body).toBeUndefined();                // only a preview until the reader loads it
+  expect(await where("hist-1")).toEqual(["history", "hist-1", 2]);
+  expect(await where("nope")).toBeUndefined();
+
+  // Nothing waiting: the newest message of the history.
+  Object.assign(harness.mailbox, { state: inspection() });
+  expect(await where()).toEqual(["history", "hist-2", 2]);
+
+  // A load that is already running is joined instead of searching a list that is not there yet.
+  Object.assign(harness.mailbox, { history: undefined, historyAt: 0 });
+  hold = true; fetches = 0;
+  const running = harness.mailbox.loadHistory(harness.context);
+  const asked = where("hist-1");
+  await new Promise(done => setTimeout(done, 0));
+  expect(harness.mailbox.snapshot().historyLoading).toBe(true);
+  release();
+  await running;
+  expect(await asked).toEqual(["history", "hist-1", 2]);
+  expect(fetches).toBe(1);
+
+  // A load that finishes after the session stopped leaves nothing behind.
+  hold = true;
+  Object.assign(harness.mailbox, { historyAt: 0 });
+  const late = harness.mailbox.loadHistory(harness.context);
+  await new Promise(done => setTimeout(done, 0));
+  await harness.mailbox.shutdown(harness.context);
+  release();
+  await late;
+  expect(harness.mailbox.snapshot().history).toBeUndefined();
+});

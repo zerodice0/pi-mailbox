@@ -20,11 +20,12 @@ import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MailboxBoard, boardOptions, loadPosition, savePosition, type BoardSnapshot } from "./board.ts";
+import { MailboxBoard, boardOptions, loadPosition, ordered, savePosition, type BoardSnapshot, type Tab } from "./board.ts";
+import { MailReader, READER_WIDTH, readerOptions, type ReaderKey } from "./reader.ts";
 import { defaultRoot } from "./local.ts";
 import { Trace, inputKind } from "./trace.ts";
 import type { OverlayOptions } from "@earendil-works/pi-tui";
-import { ReceiverError, type Call, type ClaimBundle, type Inspection, type NativeAgent, type NativeClaim,
+import { ReceiverError, type Call, type ClaimBundle, type Inspection, type MailRecord, type NativeAgent, type NativeClaim,
   type NativeMessage, type Operation, type ReceiverReplies, type Registration, type Request, type Thresholds,
   type Urgency } from "./types.ts";
 
@@ -58,6 +59,10 @@ export interface Backend {
   eligible(env: Environment): boolean;
   /** Extra registration fields (the local backend keys agents by pi session id and alias). */
   registration?(ctx: ExtensionContext, pi: ExtensionAPI): Request;
+  /** This session's retained mail in both directions, newest first. View only. */
+  history?(agent: NativeAgent, cwd: string): Promise<MailRecord[]>;
+  /** One message of this session's mailbox in full. View only: never acknowledges it. */
+  message?(agent: NativeAgent, id: string, cwd: string): Promise<MailRecord | undefined>;
 }
 
 interface JournalEntry { type?: string; id?: string; customType?: string; content?: unknown; details?: unknown }
@@ -98,6 +103,8 @@ const NOT_TYPING = /^(?:\x1b\[[IO]|\x1b\[[\d:]*;\d*:3(?:;[\d:]*)?[A-Za-z~]|\x1b\
 export const TRACE_HEARTBEAT_MS = 600000;
 /** How often mail held behind an untouched draft is rechecked once the quiet time has passed. */
 export const DRAFT_RECHECK_MS = 30000;
+/** A shown history older than this is fetched again. */
+export const HISTORY_STALE_MS = 60000;
 /** A recheck that finds new typing behind the same reason is traced at most this often. */
 export const TRACE_INPUT_MS = 10000;
 export const isTyping = (data: string): boolean => data.length > 0 && !NOT_TYPING.test(data);
@@ -169,7 +176,13 @@ export class PiMailbox {
   private registered?: string;
   /** idle_source of the last wake claim, when the backend reports it. */
   private idleSource?: string;
-  private board?: { close: () => void; rerender: () => void };
+  private board?: { close: () => void; rerender: () => void; showTab: (tab: Tab) => void; selection: () => { tab: Tab; id?: string } };
+  /** Closes the open full-text reader, if any. */
+  private reader?: () => void;
+  private history?: MailRecord[];
+  private historyLoad?: Promise<void>;
+  private historyError?: string;
+  private historyAt = 0;
 
   private call: Call;
 
@@ -276,6 +289,8 @@ export class PiMailbox {
     if (this.safety) this.timers.clearInterval(this.safety);
     this.timer = this.safety = undefined; this.timerAt = Infinity;
     this.board?.close();
+    this.reader?.();
+    this.history = undefined; this.historyError = undefined; this.historyAt = 0;
     for (const pending of [...this.pending.values()])
       await this.release(pending, "unknown", "pi receiver shutdown without correlated ACK", ctx);
     this.pending.clear();
@@ -746,7 +761,7 @@ export class PiMailbox {
     return lines.join("\n");
   }
 
-  // ---- view-only mailbox board ---------------------------------------------------------------
+  // ---- view-only mailbox board, history and reader ---------------------------------------------
   snapshot(): BoardSnapshot {
     return {
       backend: this.backend.name,
@@ -754,13 +769,114 @@ export class PiMailbox {
       urgent: new Set((this.state?.urgent ?? []).map(item => item.message_id)),
       processing: [...this.pending.values()].some(pending => pending.phase !== "unknown"),
       error: this.errors.size ? this.lastError : undefined,
+      history: this.history, historyLoading: this.historyLoad !== undefined, historyError: this.historyError,
     };
+  }
+  /**
+   * Fetch this session's mail in both directions for the history tab. View only; a failure shows in
+   * the tab. A fetch that is already running is joined, so callers can wait for its result.
+   */
+  loadHistory(ctx: ExtensionContext): Promise<void> {
+    if (!this.belongs(ctx)) return Promise.resolve();
+    return this.historyLoad ??= (async () => {
+      this.board?.rerender();
+      try {
+        const registration = await this.register(ctx);
+        if (!registration || !this.backend.history) throw new Error("this session has no mailbox registration");
+        const history = await this.backend.history(registration.agent, ctx.cwd);
+        if (this.stopped || !this.current(ctx)) return;       // the session ended or changed meanwhile
+        this.history = history;
+        this.historyError = undefined;
+      } catch (error) {
+        if (!this.stopped) this.historyError = diagnosticText(String(error instanceof Error ? error.message : error), 200);
+      } finally {
+        this.historyLoad = undefined;
+        this.historyAt = this.now();
+        this.board?.rerender();
+      }
+    })();
+  }
+  /** The waiting mail as records, in the order the panel lists it. They only carry a preview. */
+  private waiting(): MailRecord[] {
+    const me = this.registration?.agent.alias ?? "";
+    return ordered(this.state?.inbox ?? []).map(item => ({
+      message_id: item.message_id, thread_id: item.thread_id, kind: item.kind, urgency: item.urgency, subject: item.subject,
+      sender: item.sender, recipient: me, direction: "in" as const, state: item.state, via: null, reply_to: item.target_message_id,
+      created_at: item.created_at, delivered_at: null, handled_at: null, preview: item.preview,
+    }));
+  }
+  /**
+   * Which message `/mail read [id]` means, and the list it belongs to. With an ID: the waiting mail,
+   * then the history, by ID prefix. Without: the message the panel has chosen, else the first
+   * waiting one, else the newest in the history.
+   */
+  async locate(ctx: ExtensionContext, reference?: string): Promise<{ tab: Tab; list: MailRecord[]; index: number } | undefined> {
+    const waiting = this.waiting();
+    const history = async () => {
+      if (!this.history || this.historyError || this.historyLoad || this.now() - this.historyAt > HISTORY_STALE_MS) await this.loadHistory(ctx);
+      return [...this.history ?? []];
+    };
+    const at = (tab: Tab, list: MailRecord[], index: number) => index < 0 ? undefined : { tab, list, index };
+    if (reference) {
+      const match = (item: MailRecord) => item.message_id.startsWith(reference);
+      return at("inbox", waiting, waiting.findIndex(match)) ?? await history().then(list => at("history", list, list.findIndex(match)));
+    }
+    const chosen = this.board?.selection();
+    if (chosen?.id) {
+      const list = chosen.tab === "history" ? await history() : waiting;
+      const found = at(chosen.tab, list, list.findIndex(item => item.message_id === chosen.id));
+      if (found) return found;
+    }
+    if (waiting.length) return at("inbox", waiting, 0);
+    return history().then(list => at("history", list, list.length ? 0 : -1));
+  }
+  /** `/mail read [id]`: open a message in the full-text reader. */
+  async read(ctx: ExtensionContext, reference?: string): Promise<void> {
+    if (ctx.mode !== "tui") { ctx.ui.notify("The mailbox reader needs interactive mode.", "error"); return; }
+    const found = await this.locate(ctx, reference);
+    if (found) return this.openReader(ctx, found.tab, found.list, found.index);
+    if (this.historyError) ctx.ui.notify(`Mailbox history: ${this.historyError}`, "error");
+    else ctx.ui.notify(reference ? `No mail in this session's mailbox matches ${reference}.` : "No mail to read.", "warning");
+  }
+  /** Show the full-text reader over the list a message came from. It is modal; callers never await it. */
+  private openReader(ctx: ExtensionContext, tab: Tab, list: readonly MailRecord[], index: number): void {
+    this.reader?.();                                        // one reader at a time
+    const handle = { closed: false, close: () => undefined as void };
+    const mine = () => { handle.closed = true; handle.close(); };
+    this.reader = mine;
+    // pi lays the overlay out from this object on every frame; the reader keeps its width fitted to the terminal.
+    const options: OverlayOptions = { anchor: "center", width: READER_WIDTH };
+    void (async () => {
+      const { matchesKey, visibleWidth } = await import("@earendil-works/pi-tui");
+      if (handle.closed) return;
+      const agent = this.registration?.agent, backend = this.backend;
+      await ctx.ui.custom<void>((tui, _theme, _keybindings, done) => {
+        handle.close = () => done();
+        // Closed between the import and this point (a second reader, or the session ended): never stay open.
+        if (handle.closed) setTimeout(done, 0);
+        Object.assign(options, readerOptions(tui.terminal.columns, tui.terminal.rows));
+        return new MailReader({
+          items: list, index, label: tab === "inbox" ? "waiting" : "history", backend: backend.name, overlay: options,
+          load: agent && backend.message ? item => backend.message!(agent, item.message_id, ctx.cwd) : undefined,
+          terminal: () => ({ columns: tui.terminal.columns, rows: tui.terminal.rows }), measure: visibleWidth,
+          matches: (data, key: ReaderKey) => matchesKey(data, key), requestRender: () => tui.requestRender(), close: () => done(),
+        });
+      }, { overlay: true, overlayOptions: options });
+    })().catch(error => ctx.ui.notify(`mailbox reader: ${String(error)}`, "error"))
+      .finally(() => { if (this.reader === mine) this.reader = undefined; });
+  }
+  /** Open the reader on what the panel shows: the row or detail the user clicked. */
+  private openFrom(ctx: ExtensionContext, tab: Tab, id: string): void {
+    const list = tab === "history" ? [...this.history ?? []] : this.waiting();
+    const index = list.findIndex(item => item.message_id === id);
+    if (index >= 0) this.openReader(ctx, tab, list, index);
   }
   /**
    * Show, hide or toggle the side panel (alt+m, ctrl+shift+m, /mail). It is non-capturing, reads
    * live state and never ACKs. `reset` moves it back to its default place above the editor.
+   * With `tab` the panel is shown on that tab (/mail history).
    */
-  async showMailbox(ctx: ExtensionContext, action: "toggle" | "on" | "off" | "reset" = "toggle"): Promise<void> {
+  async showMailbox(ctx: ExtensionContext, action: "toggle" | "on" | "off" | "reset" = "toggle", tab?: Tab): Promise<void> {
     if (ctx.mode !== "tui") { ctx.ui.notify("The mailbox needs interactive mode.", "error"); return; }
     const root = defaultRoot(this.environment);
     if (action === "reset") {
@@ -769,12 +885,17 @@ export class PiMailbox {
       if (this.board) { this.board.rerender(); return; }
       action = "on";
     }
-    if (this.board) { if (action !== "on") this.board.close(); return; }
+    if (this.board) {
+      if (tab) { this.board.showTab(tab); if (tab === "history") void this.loadHistory(ctx); }
+      else if (action !== "on") this.board.close();
+      return;
+    }
     if (action === "off") return;
     const { visibleWidth } = await import("@earendil-works/pi-tui");
     if (this.board) return;
     const options = this.boardOptions ??= boardOptions(loadPosition(root));
-    const board: { close: () => void; rerender: () => void } = { close: () => undefined, rerender: () => undefined };
+    const board: NonNullable<PiMailbox["board"]> = { close: () => undefined, rerender: () => undefined, showTab: () => undefined,
+      selection: () => ({ tab: tab ?? "inbox" }) };
     this.board = board;
     // Refresh in the background; the board re-renders when the state arrives.
     if (this.belongs(ctx)) void (async () => {
@@ -783,15 +904,24 @@ export class PiMailbox {
       try { this.state = await this.receiver("inspect", identity(registration.agent), ctx); this.render(ctx); }
       catch (error) { this.report(ctx, error, "inspect"); }
     })();
-    // Ages ("3m") move on even when nothing else changes.
-    const tick = this.timers.setInterval(() => board.rerender(), 30000);
+    if (tab === "history") void this.loadHistory(ctx);
+    // Ages ("3m") move on even when nothing else changes; a shown history is refetched once it is stale.
+    const tick = this.timers.setInterval(() => {
+      if (board.selection().tab === "history" && this.now() - this.historyAt > HISTORY_STALE_MS) void this.loadHistory(ctx);
+      board.rerender();
+    }, 30000);
     try {
       await ctx.ui.custom<void>((tui, _theme, _keybindings, done) => {
+        const view = new MailboxBoard({ snapshot: () => this.snapshot(), overlay: options, measure: visibleWidth, tab,
+          terminal: () => ({ columns: tui.terminal.columns, rows: tui.terminal.rows }),
+          requestRender: () => tui.requestRender(), moved: position => savePosition(root, position),
+          open: (from, id) => this.openFrom(ctx, from, id),
+          tabbed: shown => { if (shown === "history") void this.loadHistory(ctx); } });
         board.close = () => done();
         board.rerender = () => tui.requestRender();
-        return new MailboxBoard({ snapshot: () => this.snapshot(), overlay: options, measure: visibleWidth,
-          terminal: () => ({ columns: tui.terminal.columns, rows: tui.terminal.rows }),
-          requestRender: () => tui.requestRender(), moved: position => savePosition(root, position) });
+        board.showTab = shown => view.showTab(shown);
+        board.selection = () => view.selection();
+        return view;
       }, { overlay: true, overlayOptions: options });
     } finally {
       this.timers.clearInterval(tick);
@@ -799,4 +929,3 @@ export class PiMailbox {
     }
   }
 }
-

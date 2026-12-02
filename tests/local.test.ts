@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { LocalMailbox, renderBundle, type StoredMessage } from "../src/local.ts";
+import { LocalMailbox, localRecord, renderBundle, type StoredMessage } from "../src/local.ts";
 import type { ClaimBundle } from "../src/types.ts";
 
 const directories: string[] = [];
@@ -162,6 +162,32 @@ test("replying to received mail handles it; handle and read are recipient-scoped
   expect(a.read("aaaaaaaa-1111").map(message => message.message_id)).toEqual([answer.message_id]);
   expect(a.handle("aaaaaaaa-1111", [answer.message_id])[0].state).toBe("handled");
   expect(a.findMessage(answer.message_id.slice(0, 8)).message_id).toBe(answer.message_id);
+});
+
+test("history lists what an agent received and sent, newest first, without changing any state", async () => {
+  const { a, b, idB, alpha } = harness();
+  const beta = { kind: "agent" as const, agent_id: "bbbbbbbb-2222" };
+  const question = a.send(alpha, "beta", { body: "status?", subject: "check" });
+  clock += 10;
+  applied(b, bundle(await b.call("claim", { ...idB, wake: true })));
+  const answer = b.send(beta, "alpha", { body: "done", reply_to: question.message_id });
+  clock += 10;
+  const later = a.send(alpha, "beta", { body: "thanks", kind: "fyi" });
+  const states = () => [question, answer, later].map(message => a.message(message.message_id)?.state);
+  const before = states();
+  expect(a.history("aaaaaaaa-1111").map(message => message.message_id)).toEqual([later.message_id, answer.message_id, question.message_id]);
+  expect(a.history("aaaaaaaa-1111", 1).map(message => message.message_id)).toEqual([later.message_id]);
+  expect(b.history("bbbbbbbb-2222").length).toBe(3);
+  expect(a.history("cccccccc-3333")).toEqual([]);
+  expect(states()).toEqual(before);
+
+  const records = a.history("aaaaaaaa-1111").map(message => localRecord(message, "aaaaaaaa-1111"));
+  expect(records.map(record => [record.direction, record.sender, record.recipient, record.kind, record.body])).toEqual([
+    ["out", "alpha", "beta", "fyi", "thanks"], ["in", "beta", "alpha", "action", "done"], ["out", "alpha", "beta", "action", "status?"]]);
+  expect(records[2]).toMatchObject({ subject: "check", state: "handled", reply_to: null });
+  // The reader fetches a waiting message in full; only the recipient's own mailbox answers.
+  expect(a.read("aaaaaaaa-1111", { message_id: answer.message_id })[0]?.body).toBe("done");
+  expect(a.read("aaaaaaaa-1111", { message_id: later.message_id })).toEqual([]);
 });
 
 test("a stale registration from another process cannot claim", async () => {

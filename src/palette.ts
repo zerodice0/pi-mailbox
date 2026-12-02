@@ -23,6 +23,7 @@ export const BG_OFF = "\x1b[49m";
 
 export type Measure = (text: string) => number;
 
+const CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/, CONTROLS = new RegExp(CONTROL.source, "g");
 /** Collapse control characters and whitespace runs: mail bodies are untrusted text. */
 export const oneLine = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
 
@@ -63,8 +64,10 @@ export function wrap(text: string, width: number, lines: number, measure: Measur
 /** Paint segments left to right within `width`, stopping at the first clipped segment. */
 export function paint(segments: Segment[], width: number, measure: Measure): { out: string; used: number } {
   let used = 0, out = "";
-  for (const [text, tone, bold] of segments) {
-    if (!text) continue;
+  for (const [raw, tone, bold] of segments) {
+    if (!raw) continue;
+    // Senders, states and IDs come from other processes: no control character reaches the terminal.
+    const text = CONTROL.test(raw) ? raw.replace(CONTROLS, " ") : raw;
     const part = clip(text, width - used, measure);
     if (!part) break;
     used += measure(part);
