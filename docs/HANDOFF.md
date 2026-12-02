@@ -12,16 +12,16 @@
 - **변경 순서:** HAM 프로토콜에 맞춰야 하는 변경은 HAM 저장소에 먼저 반영합니다. HAM은 모든 호스트를 함께 업그레이드해야 합니다.
 - **HAM 없이 쓰는 경우:** HAM이 없거나 Herdr 밖이면 local 백엔드로 동작합니다(`PI_MAILBOX_BACKEND`로 강제할 수 있습니다).
 
-## 배포 상태 (2026-12-01)
+## 배포 상태 (2026-12-02)
 
 | 호스트 | pi-mailbox | HAM | Herdr pi 통합 |
 |---|---|---|---|
-| Mac Studio | `06d98f8`(git 소스, `pi update`) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
-| macbook-pro | `06d98f8`(git 소스, `pi update`) | `dc42031`(`ham rollout`) | v9 |
-| winmini | `06d98f8`(git 소스, `pi update`) | `dc42031`(로컬 체크아웃) | v9 |
-| rogallyx | `06d98f8`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
-| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `06d98f8`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `06d98f8`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| Mac Studio | `b11be07`(git 소스, `pi update`) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
+| macbook-pro | `b11be07`(git 소스, `pi update`) | `dc42031`(`ham rollout`) | v9 |
+| winmini | `b11be07`(git 소스, `pi update`) | `dc42031`(로컬 체크아웃) | v9 |
+| rogallyx | `b11be07`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
+| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `b11be07`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `b11be07`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
 | winmax2 | `88a5fb7`(아직 로컬 클론 경로, 오프라인이라 `f03978c` 이후 미반영) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
 
 - HAM 열은 2026-11-28에 확인한 값입니다. Mac Studio만 2026-12-01에 다시 확인했습니다.
