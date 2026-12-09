@@ -24,7 +24,7 @@ import { MailboxBoard, boardOptions, loadPosition, ordered, savePosition, type B
 import { MailReader, READER_WIDTH, readerOptions, type ReaderKey } from "./reader.ts";
 import { defaultRoot } from "./local.ts";
 import { Trace, inputKind } from "./trace.ts";
-import type { OverlayOptions } from "@earendil-works/pi-tui";
+import type { OverlayHandle, OverlayOptions } from "@earendil-works/pi-tui";
 import { ReceiverError, type Call, type ClaimBundle, type Inspection, type MailRecord, type NativeAgent, type NativeClaim,
   type NativeMessage, type Operation, type ReceiverReplies, type Registration, type Request, type Thresholds,
   type Urgency } from "./types.ts";
@@ -176,7 +176,8 @@ export class PiMailbox {
   private registered?: string;
   /** idle_source of the last wake claim, when the backend reports it. */
   private idleSource?: string;
-  private board?: { close: () => void; rerender: () => void; showTab: (tab: Tab) => void; selection: () => { tab: Tab; id?: string } };
+  private board?: { close: () => void; rerender: () => void; showTab: (tab: Tab) => void; selection: () => { tab: Tab; id?: string };
+    move: (direction: number) => void; focus: (on?: boolean) => void; focused: () => boolean };
   /** Closes the open full-text reader, if any. */
   private reader?: () => void;
   private history?: MailRecord[];
@@ -865,6 +866,13 @@ export class PiMailbox {
     })().catch(error => ctx.ui.notify(`mailbox reader: ${String(error)}`, "error"))
       .finally(() => { if (this.reader === mine) this.reader = undefined; });
   }
+  /** alt+shift+m: give the keyboard to the panel (opening it first), or back to the editor. */
+  focusMailbox(ctx: ExtensionContext): Promise<void> {
+    if (this.board) { this.board.focus(); return Promise.resolve(); }
+    return this.showMailbox(ctx, "on", undefined, true);
+  }
+  /** alt+shift+up/down: move the open panel's choice while the editor keeps the keyboard. */
+  moveMailbox(direction: number): void { this.board?.move(direction); }
   /** Open the reader on what the panel shows: the row or detail the user clicked. */
   private openFrom(ctx: ExtensionContext, tab: Tab, id: string): void {
     const list = tab === "history" ? [...this.history ?? []] : this.waiting();
@@ -876,7 +884,7 @@ export class PiMailbox {
    * live state and never ACKs. `reset` moves it back to its default place above the editor.
    * With `tab` the panel is shown on that tab (/mail history).
    */
-  async showMailbox(ctx: ExtensionContext, action: "toggle" | "on" | "off" | "reset" = "toggle", tab?: Tab): Promise<void> {
+  async showMailbox(ctx: ExtensionContext, action: "toggle" | "on" | "off" | "reset" = "toggle", tab?: Tab, focus = false): Promise<void> {
     if (ctx.mode !== "tui") { ctx.ui.notify("The mailbox needs interactive mode.", "error"); return; }
     const root = defaultRoot(this.environment);
     if (action === "reset") {
@@ -891,11 +899,14 @@ export class PiMailbox {
       return;
     }
     if (action === "off") return;
-    const { visibleWidth } = await import("@earendil-works/pi-tui");
+    const { matchesKey, visibleWidth } = await import("@earendil-works/pi-tui");
     if (this.board) return;
     const options = this.boardOptions ??= boardOptions(loadPosition(root));
+    let handle: OverlayHandle | undefined, wanted = focus;
     const board: NonNullable<PiMailbox["board"]> = { close: () => undefined, rerender: () => undefined, showTab: () => undefined,
-      selection: () => ({ tab: tab ?? "inbox" }) };
+      selection: () => ({ tab: tab ?? "inbox" }), move: () => undefined, focused: () => handle?.isFocused() ?? false,
+      // Before pi hands over the overlay, remember the wish and apply it then.
+      focus: (on = !board.focused()) => { wanted = on; if (handle) { if (on) handle.focus(); else handle.unfocus(); board.rerender(); } } };
     this.board = board;
     // Refresh in the background; the board re-renders when the state arrives.
     if (this.belongs(ctx)) void (async () => {
@@ -916,13 +927,15 @@ export class PiMailbox {
           terminal: () => ({ columns: tui.terminal.columns, rows: tui.terminal.rows }),
           requestRender: () => tui.requestRender(), moved: position => savePosition(root, position),
           open: (from, id) => this.openFrom(ctx, from, id),
-          tabbed: shown => { if (shown === "history") void this.loadHistory(ctx); } });
+          tabbed: shown => { if (shown === "history") void this.loadHistory(ctx); },
+          focused: () => board.focused(), blur: () => board.focus(false), matches: (data, key) => matchesKey(data, key) });
+        board.move = direction => { view.move(direction); tui.requestRender(); };
         board.close = () => done();
         board.rerender = () => tui.requestRender();
         board.showTab = shown => view.showTab(shown);
         board.selection = () => view.selection();
         return view;
-      }, { overlay: true, overlayOptions: options });
+      }, { overlay: true, overlayOptions: options, onHandle: given => { handle = given; if (wanted) board.focus(true); } });
     } finally {
       this.timers.clearInterval(tick);
       if (this.board === board) this.board = undefined;

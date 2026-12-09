@@ -17,6 +17,11 @@ import { clip, fg, oneLine, row, rule, titleRule, wrap, type Line, type Measure,
 import type { InboxItem, MailRecord } from "./types.ts";
 
 export const BOARD_KEYS = ["alt+m", "ctrl+shift+m"] as const;
+/** Gives the keyboard to the panel (opening it first) and back to the editor. */
+export const FOCUS_KEY = "alt+shift+m";
+/** Move the panel's choice while the editor keeps the keyboard. alt+up/down are pi's own (queued messages, model order). */
+export const MOVE_KEYS = { "alt+shift+up": -1, "alt+shift+down": 1 } as const;
+export type BoardKey = "up" | "down" | "left" | "right" | "tab" | "shift+tab" | "enter" | "escape" | "j" | "k" | "h" | "l" | typeof FOCUS_KEY;
 export const WIDTH = 50;
 /** Rows kept free at the bottom for the editor and footer. */
 export const BOTTOM = 6;
@@ -223,6 +228,11 @@ export class MailboxBoard {
     open?: (tab: Tab, id: string) => void;
     /** The shown tab changed (the history is loaded when it is first shown). */
     tabbed?: (tab: Tab) => void;
+    /** Whether the panel holds the keyboard right now (asked on every frame: focus can leave by a click elsewhere). */
+    focused?: () => boolean;
+    /** Give the keyboard back to the editor. */
+    blur?: () => void;
+    matches?: (data: string, key: BoardKey) => boolean;
     tab?: Tab;
     now?: () => number;
   }) { this.tab = options.tab ?? "inbox"; }
@@ -249,7 +259,7 @@ export class MailboxBoard {
   private signature(snapshot: BoardSnapshot, width: number, now: number): string {
     const history = this.tab !== "history" ? [] : [snapshot.historyLoading ? 1 : 0, snapshot.historyError ?? "", snapshot.history ? 1 : 0,
       ...(snapshot.history ?? []).map(item => [item.message_id, item.state, item.via ?? "", item.subject, age(item.created_at, now)].join(":"))];
-    return [width, this.tab, this.selected[this.tab] ?? "", this.from[this.tab], this.drag ? 1 : 0, snapshot.backend, snapshot.processing ? 1 : 0, snapshot.error ?? "",
+    return [width, this.tab, this.selected[this.tab] ?? "", this.from[this.tab], this.drag ? 1 : 0, this.options.focused?.() ? 1 : 0, snapshot.backend, snapshot.processing ? 1 : 0, snapshot.error ?? "",
       ...snapshot.items.map(item => [item.message_id, item.state, item.kind, item.urgency ?? "",
         snapshot.urgent.has(item.message_id) ? 1 : 0, age(item.created_at, now)].join(":")), "/", ...history].join("|");
   }
@@ -268,7 +278,8 @@ export class MailboxBoard {
     const queued = snapshot.items.length, urgent = snapshot.items.filter(item => item.urgency || snapshot.urgent.has(item.message_id)).length;
     const facts = [snapshot.backend === "ham" ? "HAM" : "local", queued ? `${queued} queued` : "empty",
       urgent && `${urgent} urgent`, snapshot.processing && "delivering"].filter(Boolean).join(" · ");
-    const title = ` ${fg(this.drag ? "ok" : "title", "mailbox", true)} `;
+    const focused = this.options.focused?.() ?? false;
+    const title = ` ${fg(this.drag || focused ? "ok" : "title", "mailbox", true)} `;
     const note = ` ${fg(urgent ? "warn" : "label", facts)} `;
     const on = (tab: Tab): [Tone, boolean] => this.tab === tab ? ["title", true] : ["label", false];
     const count = queued ? ` ${queued}` : "";
@@ -279,7 +290,8 @@ export class MailboxBoard {
       row(tabs, width, measure),
       row({ left: [] }, width, measure),
       ...lines.map(line => line === "rule" ? rule(width, ["├", "┤"]) : row(line, width, measure)),
-      row({ left: [] }, width, measure),
+      // The keys only work while the panel holds the keyboard, so they are only named then.
+      row({ left: focused ? [["↑↓ choose · tab switch · enter read · esc back", "ok"]] : [] }, width, measure),
       rule(width, ["╰", "╯"]),
     ];
     this.listTop = TOP;
@@ -330,9 +342,31 @@ export class MailboxBoard {
     return { handled: true };
   }
 
-  private step(direction: number): TuiMouseEventResult {
+  /** Keys while the panel holds the keyboard. Everything is swallowed: nothing typed here reaches the editor. */
+  handleInput(data: string): void {
+    const is = (...keys: BoardKey[]) => keys.some(key => this.options.matches?.(data, key));
+    if (is("escape", FOCUS_KEY)) return this.options.blur?.();
+    if (is("up", "k")) this.move(-1);
+    else if (is("down", "j")) this.move(1);
+    else if (is("tab", "shift+tab", "left", "right", "h", "l")) this.showTab(this.tab === "inbox" ? "history" : "inbox");
+    else if (is("enter")) {
+      // The choice settles when a frame is drawn; mail that left since then is not opened.
+      const chosen = this.selected[this.tab];
+      if (chosen && this.items().some(item => item.message_id === chosen)) this.options.open?.(this.tab, chosen);
+    }
+    else return;
+    this.options.requestRender();
+  }
+  /** Move the choice by one message in the shown tab. */
+  move(direction: number): void { this.step(direction); }
+
+  /** The shown tab's messages in listed order. */
+  private items(): readonly { message_id: string }[] {
     const snapshot = this.options.snapshot();
-    const items: readonly { message_id: string }[] = this.tab === "history" ? snapshot.history ?? [] : ordered(snapshot.items);
+    return this.tab === "history" ? snapshot.history ?? [] : ordered(snapshot.items);
+  }
+  private step(direction: number): TuiMouseEventResult {
+    const items = this.items();
     const index = items.findIndex(item => item.message_id === this.selected[this.tab]);
     const next = items[Math.max(0, Math.min(items.length - 1, index + direction))];
     if (next) this.selected[this.tab] = next.message_id;

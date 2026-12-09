@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BOARD_KEYS, BOTTOM, MailboxBoard, WIDTH, age, boardOptions, loadPosition, ordered, savePosition, who,
+import { BOARD_KEYS, BOTTOM, FOCUS_KEY, MOVE_KEYS, MailboxBoard, WIDTH, age, boardOptions, loadPosition, ordered, savePosition, who,
   type BoardSnapshot, type Tab } from "../src/board.ts";
 import { HISTORY_LIMIT, collectHistory, historyOf, mailRecord } from "../src/ham.ts";
 import { MailReader, READER_WIDTH, bodyRows, readerSize, type ReaderKey } from "../src/reader.ts";
@@ -502,4 +502,60 @@ test("HAM history follows thread pages until this terminal has enough messages o
   expect((await collectHistory("term_me", async cursor => { cursors.push(cursor); return pageOf(1, 3); })).length).toBe(3);
   expect(cursors).toEqual([undefined]);                                 // no cursor: no second request
   expect(await collectHistory("term_other", async () => pageOf(1, 3))).toEqual([]);
+});
+
+test("with the keyboard the panel chooses, switches tabs, opens and gives the keyboard back; unfocused it shows no key hint", () => {
+  const opened: [Tab, string][] = [], tabs: Tab[] = [];
+  let focused = false, blurred = 0, renders = 0;
+  const state: BoardSnapshot = { backend: "ham", items: Array.from({ length: 8 }, (_, index) => item(index + 1)), urgent: new Set(), processing: false,
+    history: [mail(1), mail(2), mail(3)] };
+  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
+    requestRender: () => { renders++; }, moved: () => undefined, now: () => NOW, open: (tab, id) => { opened.push([tab, id]); },
+    tabbed: tab => { tabs.push(tab); }, focused: () => focused, blur: () => { blurred++; focused = false; }, matches: (data, key) => data === key });
+  expect([FOCUS_KEY, Object.keys(MOVE_KEYS)]).toEqual(["alt+shift+m", ["alt+shift+up", "alt+shift+down"]]);   // alt+up/down belong to pi
+  const plain = board.render(WIDTH);
+  expect(plain.map(strip).join("\n")).not.toContain("esc back");
+  focused = true;                                                       // focus is part of what a frame shows
+  const lit = board.render(WIDTH);
+  expect(lit).not.toBe(plain);
+  expect(lit.length).toBe(plain.length);                                // the hint takes the blank row: the panel does not jump
+  expect(strip(lit.at(-2)!)).toContain("↑↓ choose · tab switch · enter read · esc back");
+  expect(lit[0]).not.toBe(plain[0]);                                    // the title lights up
+
+  const chosen = () => { board.render(WIDTH); return board.selection(); };
+  expect(chosen()).toEqual({ tab: "inbox", id: "message-8-0000" });
+  board.handleInput("down"); board.handleInput("j");
+  expect(chosen().id).toBe("message-6-0000");
+  board.handleInput("up");
+  expect(chosen().id).toBe("message-7-0000");
+  for (let step = 0; step < 12; step++) board.handleInput("down");      // past the six-row window, clamped at the last
+  expect(chosen().id).toBe("message-1-0000");
+  expect(board.render(WIDTH).map(strip).some(line => line.includes("› ● action sender-1"))).toBe(true);
+  board.handleInput("enter");
+  expect(opened).toEqual([["inbox", "message-1-0000"]]);
+
+  board.handleInput("tab");
+  expect(tabs).toEqual(["history"]);
+  expect(chosen()).toEqual({ tab: "history", id: "history-1-0000" });
+  board.handleInput("k"); board.handleInput("down");
+  board.handleInput("enter");
+  expect(opened.at(-1)).toEqual(["history", "history-2-0000"]);
+  board.handleInput("left");
+  expect(chosen()).toEqual({ tab: "inbox", id: "message-1-0000" });     // each tab kept its choice
+
+  const before = renders;
+  board.handleInput("x"); board.handleInput("a");                       // other keys do nothing and never reach the editor
+  expect(renders).toBe(before);
+  board.handleInput("escape");
+  board.handleInput(FOCUS_KEY);
+  expect(blurred).toBe(2);
+  expect(board.render(WIDTH).map(strip).join("\n")).not.toContain("esc back");
+
+  // The direct shortcuts move the choice without focus; an empty list is left alone.
+  board.move(-1);
+  expect(chosen().id).toBe("message-2-0000");
+  state.items = [];
+  board.move(1); board.handleInput("enter");
+  expect(chosen()).toEqual({ tab: "inbox", id: undefined });
+  expect(opened.length).toBe(2);
 });

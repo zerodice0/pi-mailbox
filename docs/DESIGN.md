@@ -104,6 +104,11 @@ pi-subagents의 자식 프로세스(`PI_SUBAGENT_CHILD`)에서는 아무것도 �
   - 목록은 처리 순서(cancel, amend, action, FYI, 같은 종류 안에서는 오래된 순)로 정렬합니다. 고른 메일의 상세를 아래에 보여 줍니다.
   - 위치는 anchor 기준의 offset이며 `board.json`(local 메일함 root)에 저장합니다. 제목 줄 끌기는 fullscreen 모드의 마우스 capture로 처리합니다.
   - 보기 전용입니다. 열거나 고르는 것만으로 ACK하지 않습니다.
+  - **키보드:** 평소에는 키 입력을 받지 않습니다. `alt+shift+m`(`FOCUS_KEY`)이 `ctx.ui.custom()`의 `onHandle`로 받은 `OverlayHandle.focus()`를 불러 포커스를 주고, `esc`나 같은 키가 `unfocus()`로 입력창에 돌려줍니다. 패널이 닫혀 있으면 먼저 열고, handle이 도착하면 포커스를 줍니다.
+    - 포커스 여부는 프레임마다 `handle.isFocused()`로 묻습니다. 다른 곳을 클릭해 포커스가 떠난 경우에도 표시가 맞습니다. 이 값은 보관한 프레임의 비교 값에 들어갑니다.
+    - 포커스가 있으면 제목 색을 바꾸고, 맨 아래 빈 줄에 키 안내를 그립니다. 높이는 그대로입니다.
+    - `alt+shift+↑`/`alt+shift+↓`(`MOVE_KEYS`)는 포커스 없이 선택만 옮깁니다. `alt+↑`/`alt+↓`는 pi 기본 단축키(대기 메시지 되돌리기, 모델 순서)라 쓰지 않습니다.
+    - 전문 보기 창을 닫으면 포커스는 창을 열기 전의 대상(패널 또는 입력창)으로 돌아갑니다.
   - **탭:** Inbox(대기 중인 메일, `inspect`의 `inbox`)와 History(이 세션이 받고 보낸 메일)가 있고, 탭마다 고른 메일을 따로 기억합니다. 탭 줄 클릭이나 `/mail history`, `/mail inbox`로 바꿉니다.
   - **History의 출처:** 백엔드의 `history(agent, cwd)`가 최근 순으로 돌려줍니다.
     - HAM: `ham cli mail threads`(저장소의 보관 스레드, 전달 상태를 바꾸지 않음)를 40개씩 최대 3쪽 읽고, 수신 터미널이나 송신 터미널(`sender_context.terminal_id`)이 이 세션의 터미널인 메일만 남깁니다. 최대 100통입니다. HAM 저장소는 바꾸지 않았습니다.

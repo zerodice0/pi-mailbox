@@ -687,3 +687,10 @@ test("/mail read finds its message: by ID in the waiting mail then the history, 
   await late;
   expect(harness.mailbox.snapshot().history).toBeUndefined();
 });
+
+test("the panel shortcuts do nothing while the panel is closed", () => {
+  const harness = new Harness();
+  expect(() => harness.mailbox.moveMailbox(1)).not.toThrow();
+  expect(() => harness.mailbox.moveMailbox(-1)).not.toThrow();
+  expect(harness.notes).toEqual([]);
+});
