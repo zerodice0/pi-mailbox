@@ -3,8 +3,9 @@
  * user keeps typing while it is open. It reads the live mailbox state on every render and is
  * view-only: opening it, selecting or scrolling never acknowledges mail.
  *
- * It has two tabs: the mail waiting for this session, and the history of what the session
- * received and sent. A click on the chosen row or on the detail opens that message in full.
+ * It has three tabs: the mail waiting for this session, the history of what the session
+ * received and sent, and (with HAM) who holds which test device on the registered hosts.
+ * A click on the chosen message, or on its detail, opens it in the mail browser.
  *
  * It sits at the bottom right, above the editor, and grows upward. In fullscreen mode the
  * title row is a drag handle; clicks and the wheel choose which message the detail shows.
@@ -14,14 +15,9 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { OverlayOptions, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { clip, fg, oneLine, row, rule, titleRule, wrap, type Line, type Measure, type Segment, type Tone } from "./palette.ts";
-import type { InboxItem, MailRecord } from "./types.ts";
+import type { DeviceHost, DeviceRow, InboxItem, MailRecord } from "./types.ts";
 
 export const BOARD_KEYS = ["alt+m", "ctrl+shift+m"] as const;
-/** Gives the keyboard to the panel (opening it first) and back to the editor. */
-export const FOCUS_KEY = "alt+shift+m";
-/** Move the panel's choice while the editor keeps the keyboard. alt+up/down are pi's own (queued messages, model order). */
-export const MOVE_KEYS = { "alt+shift+up": -1, "alt+shift+down": 1 } as const;
-export type BoardKey = "up" | "down" | "left" | "right" | "tab" | "shift+tab" | "enter" | "escape" | "j" | "k" | "h" | "l" | typeof FOCUS_KEY;
 export const WIDTH = 50;
 /** Rows kept free at the bottom for the editor and footer. */
 export const BOTTOM = 6;
@@ -29,8 +25,14 @@ const RIGHT = 1;
 const LIST_ROWS = 6;
 const BODY_ROWS = 3;
 
-export type Tab = "inbox" | "history";
+export type Tab = "inbox" | "history" | "devices";
+/** The tabs that list mail; the mail browser shows these. */
+export type MailTab = Exclude<Tab, "devices">;
 export interface BoardSnapshot {
+  /** Devices tab (HAM only): the device board; undefined until first loaded. */
+  devices?: readonly DeviceHost[];
+  devicesLoading?: boolean;
+  devicesError?: string;
   backend: "ham" | "local";
   /** History tab: this session's mail in both directions, newest first; undefined until first loaded. */
   history?: readonly MailRecord[];
@@ -103,9 +105,9 @@ const SENDER = 13;
  * First row of the list window. It only moves when the chosen row would leave it, so a row stays
  * where it was clicked and the second click (which opens it) lands on the same message.
  */
-const windowStart = (index: number, count: number, from: number) =>
-  Math.max(0, Math.min(Math.max(index - LIST_ROWS + 1, Math.min(from, index)), count - LIST_ROWS));
-const fit = (text: string, width: number, measure: Measure) => {
+export const windowStart = (index: number, count: number, from: number, rows = LIST_ROWS) =>
+  Math.max(0, Math.min(Math.max(index - rows + 1, Math.min(from, index)), count - rows));
+export const fit = (text: string, width: number, measure: Measure) => {
   const part = clip(text, width, measure);
   return part + " ".repeat(Math.max(0, width - measure(part)));
 };
@@ -199,21 +201,77 @@ export function historyLines(snapshot: BoardSnapshot, selectedId: string | undef
   return { lines, list: shown.map(item => item.message_id), listStart: start, selected: current.message_id, detail };
 }
 
+/** How a device row is keyed in the Devices tab: device IDs are only unique per host. */
+export const deviceKey = (device: DeviceRow) => `${device.host}/${device.device_id}`;
+export const devicesOf = (hosts: readonly DeviceHost[] | undefined) => (hosts ?? []).flatMap(host => host.devices);
+function deviceBadge(device: DeviceRow): [mark: string, tone: Tone, word: string] {
+  if (device.finding === "stale" || device.claim === "stale") return ["!", "warn", "stale claim"];
+  if (device.finding === "missing") return ["!", "crit", "claimed, not seen"];
+  if (device.holder) return ["●", "ok", "held"];
+  return ["○", "label", "free"];
+}
+/** A host name as short as it stays recognisable: `geom-eungoms-Mac-Studio-2` reads as `Mac-Studio-2`. */
+export const hostName = (host: string) => host.replace(/^[^-]+-[^-]+-(?=Mac|MacBook)/i, "").replace(/^zerodice0-/, "");
+const HOST = 12, DEVICE = 15;
+
+/** The devices tab: every device HAM sees on the registered hosts and who holds it. View only. */
+export function devicesLines(snapshot: BoardSnapshot, selectedId: string | undefined, inner: number, measure: Measure,
+                             now = Date.now(), from = 0): TabView {
+  const none = (lines: Line[]): TabView => ({ lines, list: [], listStart: 0, detail: -1 });
+  const hosts = snapshot.devices, items = devicesOf(hosts);
+  const silent = (hosts ?? []).filter(host => !host.fresh).map(host => hostName(host.host));
+  const summary: Line = { left: [[`${hosts?.length ?? 0} hosts${silent.length ? ` · not reporting: ${silent.join(", ")}` : ""}`, silent.length ? "warn" : "label"]] };
+  if (!items.length) {
+    if (snapshot.devicesError) return none([{ left: [["Devices unavailable", "crit", true]] }, { left: [[oneLine(snapshot.devicesError), "label"]] }]);
+    if (!hosts || snapshot.devicesLoading) return none([{ left: [["Loading devices…", "label"]] }]);
+    return none([{ left: [["No devices attached", "name", true]] }, summary, { left: [["Claim one with: ham device claim", "label"]] }]);
+  }
+  const index = Math.max(0, items.findIndex(item => deviceKey(item) === selectedId));
+  const current = items[index];
+  const start = windowStart(index, items.length, from);
+  const shown = items.slice(start, start + LIST_ROWS);
+  const lines: (Line | "rule")[] = shown.map(item => {
+    const [mark, tone] = deviceBadge(item);
+    const chosen = item === current;
+    return {
+      left: [[chosen ? "›" : " ", "ok"], [" "], [mark, tone], [" "], [fit(hostName(item.host), HOST, measure), "label"], [" "],
+        [fit(item.label || item.device_id, DEVICE, measure), "name", chosen], [" "], [item.holder ? who(item.holder.alias) : "free", item.holder ? "name" : "label"]],
+      right: [[item.claimed_at === null ? "" : age(item.claimed_at, now), "label"]],
+    } satisfies Line;
+  });
+  const hidden = items.length - shown.length;
+  if (hidden) lines.push({ left: [["  "], [`${index + 1} of ${items.length} · scroll to see`, "label"]] });
+  if (snapshot.devicesError) lines.push({ left: [["  "], [`refresh failed: ${oneLine(snapshot.devicesError)}`, "warn"]] });
+  lines.push("rule");
+  const detail = lines.length;
+  const [mark, tone, word] = deviceBadge(current);
+  lines.push({ left: [[mark, tone], [" "], [word, tone === "label" ? "name" : tone, true], [`  ${current.platform}`, "label"]], right: [[hostName(current.host), "label"]] });
+  lines.push({ left: [[current.device_id, "name"], [current.label ? `  ${current.label}` : "", "label"], [` · ${current.observed}`, "label"]] });
+  if (current.holder) {
+    const repo = current.holder.repo.split("/").pop() ?? "";
+    lines.push({ left: [["by ", "label"], [current.holder.alias, "name", true], [current.holder.pane ? ` ${current.holder.pane}` : "", "label"],
+      [current.claimed_at === null ? "" : ` · ${age(current.claimed_at, now)}`, "label"]] });
+    if (repo) lines.push({ left: [[repo, "label"]] });
+  } else lines.push({ left: [[current.finding === "unclaimed" ? "attached, nobody holds it" : "nobody holds it", "label"]] });
+  lines.push(summary);
+  return { lines, list: shown.map(deviceKey), listStart: start, selected: deviceKey(current), detail };
+}
+
 /** Rows above a tab's content: the title, the tab row and one blank row. */
 const TOP = 3;
 
 export class MailboxBoard {
   private tab: Tab;
-  private readonly selected: Record<Tab, string | undefined> = { inbox: undefined, history: undefined };
+  private readonly selected: Record<Tab, string | undefined> = { inbox: undefined, history: undefined, devices: undefined };
   private list: string[] = [];
   /** Index of the first listed message per tab; see `windowStart`. */
-  private readonly from: Record<Tab, number> = { inbox: 0, history: 0 };
+  private readonly from: Record<Tab, number> = { inbox: 0, history: 0, devices: 0 };
   /** Row of the first list item inside the rendered board. */
   private listTop = TOP;
   /** Rows of the detail block ([from, to)); a click there opens the chosen message. */
   private detailRows: [number, number] = [0, 0];
-  /** First column right of the Inbox tab; History starts there. */
-  private tabSplit = 0;
+  /** Where each tab label ends on the tab row (exclusive column, inside the board). */
+  private tabEnds: [Tab, number][] = [];
   private height = 0;
   private drag?: { x: number; y: number; ox: number; oy: number };
 
@@ -224,15 +282,10 @@ export class MailboxBoard {
     measure: Measure;
     requestRender: () => void;
     moved: (position: Position) => void;
-    /** Open a message in the full-text reader. */
-    open?: (tab: Tab, id: string) => void;
-    /** The shown tab changed (the history is loaded when it is first shown). */
+    /** Open a message in the mail browser. */
+    open?: (tab: MailTab, id: string) => void;
+    /** The shown tab changed (the history and the devices are loaded when they are shown). */
     tabbed?: (tab: Tab) => void;
-    /** Whether the panel holds the keyboard right now (asked on every frame: focus can leave by a click elsewhere). */
-    focused?: () => boolean;
-    /** Give the keyboard back to the editor. */
-    blur?: () => void;
-    matches?: (data: string, key: BoardKey) => boolean;
     tab?: Tab;
     now?: () => number;
   }) { this.tab = options.tab ?? "inbox"; }
@@ -240,7 +293,7 @@ export class MailboxBoard {
   /** Which tab is shown and which message is chosen there. */
   selection(): { tab: Tab; id?: string } { return { tab: this.tab, id: this.selected[this.tab] }; }
   showTab(tab: Tab): void {
-    if (tab === this.tab) return;
+    if (tab === this.tab || (tab === "devices" && !this.devices())) return;
     this.tab = tab;
     this.options.tabbed?.(tab);
     this.options.requestRender();
@@ -259,9 +312,13 @@ export class MailboxBoard {
   private signature(snapshot: BoardSnapshot, width: number, now: number): string {
     const history = this.tab !== "history" ? [] : [snapshot.historyLoading ? 1 : 0, snapshot.historyError ?? "", snapshot.history ? 1 : 0,
       ...(snapshot.history ?? []).map(item => [item.message_id, item.state, item.via ?? "", item.subject, age(item.created_at, now)].join(":"))];
-    return [width, this.tab, this.selected[this.tab] ?? "", this.from[this.tab], this.drag ? 1 : 0, this.options.focused?.() ? 1 : 0, snapshot.backend, snapshot.processing ? 1 : 0, snapshot.error ?? "",
+    const devices = this.tab !== "devices" ? [] : [snapshot.devicesLoading ? 1 : 0, snapshot.devicesError ?? "", snapshot.devices ? 1 : 0,
+      ...(snapshot.devices ?? []).map(host => [host.host, host.fresh ? 1 : 0, ...host.devices.map(device => [deviceKey(device), device.label, device.observed,
+        device.holder?.alias ?? "", device.holder?.pane ?? "", device.claim ?? "", device.finding ?? "",
+        device.claimed_at === null ? "" : age(device.claimed_at, now)].join(":"))].join(";"))];
+    return [width, this.tab, this.devices() ? 1 : 0, this.selected[this.tab] ?? "", this.from[this.tab], this.drag ? 1 : 0, snapshot.backend, snapshot.processing ? 1 : 0, snapshot.error ?? "",
       ...snapshot.items.map(item => [item.message_id, item.state, item.kind, item.urgency ?? "",
-        snapshot.urgent.has(item.message_id) ? 1 : 0, age(item.created_at, now)].join(":")), "/", ...history].join("|");
+        snapshot.urgent.has(item.message_id) ? 1 : 0, age(item.created_at, now)].join(":")), "/", ...history, "/", ...devices].join("|");
   }
 
   render(width: number): string[] {
@@ -270,7 +327,8 @@ export class MailboxBoard {
     const now = this.options.now?.() ?? Date.now();
     if (this.cache?.key === this.signature(snapshot, width, now)) return this.cache.lines;
     const inner = width - 4;
-    const { lines, list, selected, detail, listStart } = (this.tab === "history" ? historyLines : boardLines)(
+    if (this.tab === "devices" && !this.devices()) this.tab = "inbox";
+    const { lines, list, selected, detail, listStart } = (this.tab === "history" ? historyLines : this.tab === "devices" ? devicesLines : boardLines)(
       snapshot, this.selected[this.tab], inner, measure, now, this.from[this.tab]);
     this.list = list;
     this.from[this.tab] = listStart;
@@ -278,20 +336,21 @@ export class MailboxBoard {
     const queued = snapshot.items.length, urgent = snapshot.items.filter(item => item.urgency || snapshot.urgent.has(item.message_id)).length;
     const facts = [snapshot.backend === "ham" ? "HAM" : "local", queued ? `${queued} queued` : "empty",
       urgent && `${urgent} urgent`, snapshot.processing && "delivering"].filter(Boolean).join(" · ");
-    const focused = this.options.focused?.() ?? false;
-    const title = ` ${fg(this.drag || focused ? "ok" : "title", "mailbox", true)} `;
+    const title = ` ${fg(this.drag ? "ok" : "title", "mailbox", true)} `;
     const note = ` ${fg(urgent ? "warn" : "label", facts)} `;
     const on = (tab: Tab): [Tone, boolean] => this.tab === tab ? ["title", true] : ["label", false];
     const count = queued ? ` ${queued}` : "";
-    this.tabSplit = 2 + measure(`Inbox${count}`) + 2;
-    const tabs: Line = { left: [["Inbox", ...on("inbox")], [count, this.tab === "inbox" ? "name" : "label"], ["  ·  ", "dim"], ["History", ...on("history")]] };
+    const tabs: Line = { left: [["Inbox", ...on("inbox")], [count, this.tab === "inbox" ? "name" : "label"], ["  ·  ", "dim"], ["History", ...on("history")],
+      ...(this.devices() ? [["  ·  ", "dim"], ["Devices", ...on("devices")]] satisfies Segment[] : [])] };
+    // A click belongs to the label it is on, or to the nearer one when it lands on a separator.
+    const inboxEnd = 2 + measure(`Inbox${count}`) + 2, historyEnd = inboxEnd + 3 + measure("History") + 2;
+    this.tabEnds = [["inbox", inboxEnd], ["history", historyEnd], ...(this.devices() ? [["devices", historyEnd + 3 + measure("Devices") + 2] as [Tab, number]] : [])];
     const out = [
       titleRule(width, title, note, measure),
       row(tabs, width, measure),
       row({ left: [] }, width, measure),
       ...lines.map(line => line === "rule" ? rule(width, ["├", "┤"]) : row(line, width, measure)),
-      // The keys only work while the panel holds the keyboard, so they are only named then.
-      row({ left: focused ? [["↑↓ choose · tab switch · enter read · esc back", "ok"]] : [] }, width, measure),
+      row({ left: [] }, width, measure),
       rule(width, ["╰", "╯"]),
     ];
     this.listTop = TOP;
@@ -326,14 +385,14 @@ export class MailboxBoard {
     if (event.type === "wheel" && event.wheelDelta) return this.step(Math.sign(event.wheelDelta));
     if (event.type === "press" && event.button === "left") {
       if (event.y === 1) {
-        if (event.x < this.tabSplit) this.showTab("inbox");
-        else if (event.x < this.tabSplit + 3 + 7 + 2) this.showTab("history");
+        const hit = this.tabEnds.find(([, end]) => event.x < end);
+        if (hit) this.showTab(hit[0]);
         return { handled: true, render: true };
       }
       const id = this.list[event.y - this.listTop], chosen = this.selected[this.tab];
       // The first click chooses a row; a click on the chosen row, or on its detail, opens it in full.
       if (id && id !== chosen) { this.selected[this.tab] = id; return { handled: true, render: true }; }
-      if (chosen && (id || (event.y >= this.detailRows[0] && event.y < this.detailRows[1]))) {
+      if (chosen && this.tab !== "devices" && (id || (event.y >= this.detailRows[0] && event.y < this.detailRows[1]))) {
         this.options.open?.(this.tab, chosen);
         return { handled: true, render: true };
       }
@@ -342,34 +401,15 @@ export class MailboxBoard {
     return { handled: true };
   }
 
-  /** Keys while the panel holds the keyboard. Everything is swallowed: nothing typed here reaches the editor. */
-  handleInput(data: string): void {
-    const is = (...keys: BoardKey[]) => keys.some(key => this.options.matches?.(data, key));
-    if (is("escape", FOCUS_KEY)) return this.options.blur?.();
-    if (is("up", "k")) this.move(-1);
-    else if (is("down", "j")) this.move(1);
-    else if (is("tab", "shift+tab", "left", "right", "h", "l")) this.showTab(this.tab === "inbox" ? "history" : "inbox");
-    else if (is("enter")) {
-      // The choice settles when a frame is drawn; mail that left since then is not opened.
-      const chosen = this.selected[this.tab];
-      if (chosen && this.items().some(item => item.message_id === chosen)) this.options.open?.(this.tab, chosen);
-    }
-    else return;
-    this.options.requestRender();
-  }
-  /** Move the choice by one message in the shown tab. */
-  move(direction: number): void { this.step(direction); }
-
-  /** The shown tab's messages in listed order. */
-  private items(): readonly { message_id: string }[] {
-    const snapshot = this.options.snapshot();
-    return this.tab === "history" ? snapshot.history ?? [] : ordered(snapshot.items);
-  }
+  /** The Devices tab exists only where a device board can be read (HAM). */
+  private devices(): boolean { return this.options.snapshot().backend === "ham"; }
   private step(direction: number): TuiMouseEventResult {
-    const items = this.items();
-    const index = items.findIndex(item => item.message_id === this.selected[this.tab]);
-    const next = items[Math.max(0, Math.min(items.length - 1, index + direction))];
-    if (next) this.selected[this.tab] = next.message_id;
+    const snapshot = this.options.snapshot();
+    const keys = this.tab === "history" ? (snapshot.history ?? []).map(item => item.message_id)
+      : this.tab === "devices" ? devicesOf(snapshot.devices).map(deviceKey) : ordered(snapshot.items).map(item => item.message_id);
+    const index = keys.indexOf(this.selected[this.tab] ?? "");
+    const next = keys[Math.max(0, Math.min(keys.length - 1, index + direction))];
+    if (next) this.selected[this.tab] = next;
     return { handled: true, render: true };
   }
 }

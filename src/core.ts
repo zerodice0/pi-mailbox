@@ -20,12 +20,12 @@ import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MailboxBoard, boardOptions, loadPosition, ordered, savePosition, type BoardSnapshot, type Tab } from "./board.ts";
+import { MailboxBoard, boardOptions, loadPosition, ordered, savePosition, type BoardSnapshot, type MailTab, type Tab } from "./board.ts";
 import { MailReader, READER_WIDTH, readerOptions, type ReaderKey } from "./reader.ts";
 import { defaultRoot } from "./local.ts";
 import { Trace, inputKind } from "./trace.ts";
-import type { OverlayHandle, OverlayOptions } from "@earendil-works/pi-tui";
-import { ReceiverError, type Call, type ClaimBundle, type Inspection, type MailRecord, type NativeAgent, type NativeClaim,
+import type { OverlayOptions } from "@earendil-works/pi-tui";
+import { ReceiverError, type Call, type ClaimBundle, type DeviceHost, type Inspection, type MailRecord, type NativeAgent, type NativeClaim,
   type NativeMessage, type Operation, type ReceiverReplies, type Registration, type Request, type Thresholds,
   type Urgency } from "./types.ts";
 
@@ -63,6 +63,8 @@ export interface Backend {
   history?(agent: NativeAgent, cwd: string): Promise<MailRecord[]>;
   /** One message of this session's mailbox in full. View only: never acknowledges it. */
   message?(agent: NativeAgent, id: string, cwd: string): Promise<MailRecord | undefined>;
+  /** Device occupancy on the registered hosts (HAM's device board). View only. */
+  devices?(cwd: string): Promise<DeviceHost[]>;
 }
 
 interface JournalEntry { type?: string; id?: string; customType?: string; content?: unknown; details?: unknown }
@@ -105,6 +107,8 @@ export const TRACE_HEARTBEAT_MS = 600000;
 export const DRAFT_RECHECK_MS = 30000;
 /** A shown history older than this is fetched again. */
 export const HISTORY_STALE_MS = 60000;
+/** The Devices tab is refetched this often while it is shown: claims change while agents test. */
+export const DEVICES_STALE_MS = 30000;
 /** A recheck that finds new typing behind the same reason is traced at most this often. */
 export const TRACE_INPUT_MS = 10000;
 export const isTyping = (data: string): boolean => data.length > 0 && !NOT_TYPING.test(data);
@@ -176,14 +180,17 @@ export class PiMailbox {
   private registered?: string;
   /** idle_source of the last wake claim, when the backend reports it. */
   private idleSource?: string;
-  private board?: { close: () => void; rerender: () => void; showTab: (tab: Tab) => void; selection: () => { tab: Tab; id?: string };
-    move: (direction: number) => void; focus: (on?: boolean) => void; focused: () => boolean };
+  private board?: { close: () => void; rerender: () => void; showTab: (tab: Tab) => void; selection: () => { tab: Tab; id?: string } };
   /** Closes the open full-text reader, if any. */
   private reader?: () => void;
   private history?: MailRecord[];
   private historyLoad?: Promise<void>;
   private historyError?: string;
   private historyAt = 0;
+  private devices?: DeviceHost[];
+  private devicesLoad?: Promise<void>;
+  private devicesError?: string;
+  private devicesAt = 0;
 
   private call: Call;
 
@@ -771,7 +778,28 @@ export class PiMailbox {
       processing: [...this.pending.values()].some(pending => pending.phase !== "unknown"),
       error: this.errors.size ? this.lastError : undefined,
       history: this.history, historyLoading: this.historyLoad !== undefined, historyError: this.historyError,
+      devices: this.devices, devicesLoading: this.devicesLoad !== undefined, devicesError: this.devicesError,
     };
+  }
+  /** Fetch the device board for the Devices tab. View only; a failure shows in the tab. */
+  loadDevices(ctx: ExtensionContext): Promise<void> {
+    const fetch = this.backend.devices;
+    if (!fetch) return Promise.resolve();
+    return this.devicesLoad ??= (async () => {
+      this.board?.rerender();
+      try {
+        const devices = await fetch(ctx.cwd);
+        if (this.stopped) return;
+        this.devices = devices;
+        this.devicesError = undefined;
+      } catch (error) {
+        if (!this.stopped) this.devicesError = diagnosticText(String(error instanceof Error ? error.message : error), 200);
+      } finally {
+        this.devicesLoad = undefined;
+        this.devicesAt = this.now();
+        this.board?.rerender();
+      }
+    })();
   }
   /**
    * Fetch this session's mail in both directions for the history tab. View only; a failure shows in
@@ -806,46 +834,54 @@ export class PiMailbox {
       created_at: item.created_at, delivered_at: null, handled_at: null, preview: item.preview,
     }));
   }
+  private async freshHistory(ctx: ExtensionContext): Promise<MailRecord[]> {
+    if (!this.history || this.historyError || this.historyLoad || this.now() - this.historyAt > HISTORY_STALE_MS) await this.loadHistory(ctx);
+    return [...this.history ?? []];
+  }
   /**
-   * Which message `/mail read [id]` means, and the list it belongs to. With an ID: the waiting mail,
-   * then the history, by ID prefix. Without: the message the panel has chosen, else the first
-   * waiting one, else the newest in the history.
+   * Which message `/mail read <id>` means: the waiting mail, then the history, by ID prefix.
    */
-  async locate(ctx: ExtensionContext, reference?: string): Promise<{ tab: Tab; list: MailRecord[]; index: number } | undefined> {
-    const waiting = this.waiting();
-    const history = async () => {
-      if (!this.history || this.historyError || this.historyLoad || this.now() - this.historyAt > HISTORY_STALE_MS) await this.loadHistory(ctx);
-      return [...this.history ?? []];
-    };
-    const at = (tab: Tab, list: MailRecord[], index: number) => index < 0 ? undefined : { tab, list, index };
+  async locate(ctx: ExtensionContext, reference: string): Promise<{ tab: MailTab; id: string } | undefined> {
+    const match = (item: MailRecord) => item.message_id.startsWith(reference);
+    const waiting = this.waiting().find(match);
+    if (waiting) return { tab: "inbox", id: waiting.message_id };
+    const found = (await this.freshHistory(ctx)).find(match);
+    return found && { tab: "history", id: found.message_id };
+  }
+  /**
+   * `/mail read [inbox|history|<id>]`: open the mail browser. With an ID it opens on that message
+   * in the full view. Without, it lists the tab and message the panel has chosen, else the waiting
+   * mail, else the history when nothing waits.
+   */
+  async read(ctx: ExtensionContext, reference?: string): Promise<void> {
+    if (ctx.mode !== "tui") { ctx.ui.notify("The mail browser needs interactive mode.", "error"); return; }
+    if (reference === "inbox" || reference === "history") {
+      if (reference === "history") void this.freshHistory(ctx);
+      return this.openReader(ctx, reference);
+    }
     if (reference) {
-      const match = (item: MailRecord) => item.message_id.startsWith(reference);
-      return at("inbox", waiting, waiting.findIndex(match)) ?? await history().then(list => at("history", list, list.findIndex(match)));
+      const found = await this.locate(ctx, reference);
+      if (found) return this.openReader(ctx, found.tab, found.id, true);
+      if (this.historyError) ctx.ui.notify(`Mailbox history: ${this.historyError}`, "error");
+      else ctx.ui.notify(`No mail in this session's mailbox matches ${reference}.`, "warning");
+      return;
     }
     const chosen = this.board?.selection();
-    if (chosen?.id) {
-      const list = chosen.tab === "history" ? await history() : waiting;
-      const found = at(chosen.tab, list, list.findIndex(item => item.message_id === chosen.id));
-      if (found) return found;
+    if (chosen && chosen.tab !== "devices" && chosen.id) {
+      if (chosen.tab === "history") void this.freshHistory(ctx);
+      return this.openReader(ctx, chosen.tab, chosen.id);
     }
-    if (waiting.length) return at("inbox", waiting, 0);
-    return history().then(list => at("history", list, list.length ? 0 : -1));
+    const tab: MailTab = this.waiting().length ? "inbox" : "history";
+    if (tab === "history") void this.freshHistory(ctx);
+    this.openReader(ctx, tab);
   }
-  /** `/mail read [id]`: open a message in the full-text reader. */
-  async read(ctx: ExtensionContext, reference?: string): Promise<void> {
-    if (ctx.mode !== "tui") { ctx.ui.notify("The mailbox reader needs interactive mode.", "error"); return; }
-    const found = await this.locate(ctx, reference);
-    if (found) return this.openReader(ctx, found.tab, found.list, found.index);
-    if (this.historyError) ctx.ui.notify(`Mailbox history: ${this.historyError}`, "error");
-    else ctx.ui.notify(reference ? `No mail in this session's mailbox matches ${reference}.` : "No mail to read.", "warning");
-  }
-  /** Show the full-text reader over the list a message came from. It is modal; callers never await it. */
-  private openReader(ctx: ExtensionContext, tab: Tab, list: readonly MailRecord[], index: number): void {
-    this.reader?.();                                        // one reader at a time
+  /** Show the mail browser over the live lists. It is modal; callers never await it. */
+  private openReader(ctx: ExtensionContext, tab: MailTab, id?: string, full = false): void {
+    this.reader?.();                                        // one browser at a time
     const handle = { closed: false, close: () => undefined as void };
     const mine = () => { handle.closed = true; handle.close(); };
     this.reader = mine;
-    // pi lays the overlay out from this object on every frame; the reader keeps its width fitted to the terminal.
+    // pi lays the overlay out from this object on every frame; the browser keeps its width fitted to the terminal.
     const options: OverlayOptions = { anchor: "center", width: READER_WIDTH };
     void (async () => {
       const { matchesKey, visibleWidth } = await import("@earendil-works/pi-tui");
@@ -853,38 +889,40 @@ export class PiMailbox {
       const agent = this.registration?.agent, backend = this.backend;
       await ctx.ui.custom<void>((tui, _theme, _keybindings, done) => {
         handle.close = () => done();
-        // Closed between the import and this point (a second reader, or the session ended): never stay open.
+        // Closed between the import and this point (a second browser, or the session ended): never stay open.
         if (handle.closed) setTimeout(done, 0);
         Object.assign(options, readerOptions(tui.terminal.columns, tui.terminal.rows));
-        return new MailReader({
-          items: list, index, label: tab === "inbox" ? "waiting" : "history", backend: backend.name, overlay: options,
+        const reader = new MailReader({
+          lists: () => ({ inbox: this.waiting(), history: this.history, historyLoading: this.historyLoad !== undefined, historyError: this.historyError }),
+          tab, id, full, backend: backend.name, overlay: options,
           load: agent && backend.message ? item => backend.message!(agent, item.message_id, ctx.cwd) : undefined,
+          tabbed: shown => { if (shown === "history") void this.freshHistory(ctx).then(() => tui.requestRender()); },
           terminal: () => ({ columns: tui.terminal.columns, rows: tui.terminal.rows }), measure: visibleWidth,
           matches: (data, key: ReaderKey) => matchesKey(data, key), requestRender: () => tui.requestRender(), close: () => done(),
         });
+        // The history arrives in the background; draw it when it does.
+        if (tab === "history" && this.historyLoad) void this.historyLoad.then(() => tui.requestRender());
+        return reader;
       }, { overlay: true, overlayOptions: options });
-    })().catch(error => ctx.ui.notify(`mailbox reader: ${String(error)}`, "error"))
+    })().catch(error => ctx.ui.notify(`mail browser: ${String(error)}`, "error"))
       .finally(() => { if (this.reader === mine) this.reader = undefined; });
   }
-  /** alt+shift+m: give the keyboard to the panel (opening it first), or back to the editor. */
-  focusMailbox(ctx: ExtensionContext): Promise<void> {
-    if (this.board) { this.board.focus(); return Promise.resolve(); }
-    return this.showMailbox(ctx, "on", undefined, true);
+  /** Fetch what a panel tab shows when it is shown: the history once, the device board whenever it is stale. */
+  private loadTab(ctx: ExtensionContext, tab: Tab): void {
+    if (tab === "history") void this.loadHistory(ctx);
+    if (tab === "devices" && (!this.devices || this.devicesError || this.now() - this.devicesAt >= DEVICES_STALE_MS)) void this.loadDevices(ctx);
   }
-  /** alt+shift+up/down: move the open panel's choice while the editor keeps the keyboard. */
-  moveMailbox(direction: number): void { this.board?.move(direction); }
-  /** Open the reader on what the panel shows: the row or detail the user clicked. */
-  private openFrom(ctx: ExtensionContext, tab: Tab, id: string): void {
-    const list = tab === "history" ? [...this.history ?? []] : this.waiting();
-    const index = list.findIndex(item => item.message_id === id);
-    if (index >= 0) this.openReader(ctx, tab, list, index);
+  /** Open the browser's full view on what the panel shows: the row or detail the user clicked. */
+  private openFrom(ctx: ExtensionContext, tab: MailTab, id: string): void {
+    const list = tab === "history" ? this.history ?? [] : this.waiting();
+    if (list.some(item => item.message_id === id)) this.openReader(ctx, tab, id, true);
   }
   /**
    * Show, hide or toggle the side panel (alt+m, ctrl+shift+m, /mail). It is non-capturing, reads
    * live state and never ACKs. `reset` moves it back to its default place above the editor.
    * With `tab` the panel is shown on that tab (/mail history).
    */
-  async showMailbox(ctx: ExtensionContext, action: "toggle" | "on" | "off" | "reset" = "toggle", tab?: Tab, focus = false): Promise<void> {
+  async showMailbox(ctx: ExtensionContext, action: "toggle" | "on" | "off" | "reset" = "toggle", tab?: Tab): Promise<void> {
     if (ctx.mode !== "tui") { ctx.ui.notify("The mailbox needs interactive mode.", "error"); return; }
     const root = defaultRoot(this.environment);
     if (action === "reset") {
@@ -894,19 +932,16 @@ export class PiMailbox {
       action = "on";
     }
     if (this.board) {
-      if (tab) { this.board.showTab(tab); if (tab === "history") void this.loadHistory(ctx); }
+      if (tab) { this.board.showTab(tab); this.loadTab(ctx, tab); }
       else if (action !== "on") this.board.close();
       return;
     }
     if (action === "off") return;
-    const { matchesKey, visibleWidth } = await import("@earendil-works/pi-tui");
+    const { visibleWidth } = await import("@earendil-works/pi-tui");
     if (this.board) return;
     const options = this.boardOptions ??= boardOptions(loadPosition(root));
-    let handle: OverlayHandle | undefined, wanted = focus;
     const board: NonNullable<PiMailbox["board"]> = { close: () => undefined, rerender: () => undefined, showTab: () => undefined,
-      selection: () => ({ tab: tab ?? "inbox" }), move: () => undefined, focused: () => handle?.isFocused() ?? false,
-      // Before pi hands over the overlay, remember the wish and apply it then.
-      focus: (on = !board.focused()) => { wanted = on; if (handle) { if (on) handle.focus(); else handle.unfocus(); board.rerender(); } } };
+      selection: () => ({ tab: tab ?? "inbox" }) };
     this.board = board;
     // Refresh in the background; the board re-renders when the state arrives.
     if (this.belongs(ctx)) void (async () => {
@@ -915,10 +950,12 @@ export class PiMailbox {
       try { this.state = await this.receiver("inspect", identity(registration.agent), ctx); this.render(ctx); }
       catch (error) { this.report(ctx, error, "inspect"); }
     })();
-    if (tab === "history") void this.loadHistory(ctx);
-    // Ages ("3m") move on even when nothing else changes; a shown history is refetched once it is stale.
+    if (tab) this.loadTab(ctx, tab);
+    // Ages ("3m") move on even when nothing else changes; a shown history or device board is refetched once it is stale.
     const tick = this.timers.setInterval(() => {
-      if (board.selection().tab === "history" && this.now() - this.historyAt > HISTORY_STALE_MS) void this.loadHistory(ctx);
+      const shown = board.selection().tab;
+      if (shown === "history" && this.now() - this.historyAt > HISTORY_STALE_MS) void this.loadHistory(ctx);
+      if (shown === "devices" && this.now() - this.devicesAt >= DEVICES_STALE_MS) void this.loadDevices(ctx);
       board.rerender();
     }, 30000);
     try {
@@ -927,15 +964,13 @@ export class PiMailbox {
           terminal: () => ({ columns: tui.terminal.columns, rows: tui.terminal.rows }),
           requestRender: () => tui.requestRender(), moved: position => savePosition(root, position),
           open: (from, id) => this.openFrom(ctx, from, id),
-          tabbed: shown => { if (shown === "history") void this.loadHistory(ctx); },
-          focused: () => board.focused(), blur: () => board.focus(false), matches: (data, key) => matchesKey(data, key) });
-        board.move = direction => { view.move(direction); tui.requestRender(); };
+          tabbed: shown => this.loadTab(ctx, shown) });
         board.close = () => done();
         board.rerender = () => tui.requestRender();
         board.showTab = shown => view.showTab(shown);
         board.selection = () => view.selection();
         return view;
-      }, { overlay: true, overlayOptions: options, onHandle: given => { handle = given; if (wanted) board.focus(true); } });
+      }, { overlay: true, overlayOptions: options });
     } finally {
       this.timers.clearInterval(tick);
       if (this.board === board) this.board = undefined;

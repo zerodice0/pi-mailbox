@@ -7,7 +7,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { ReceiverError, type Inspection, type MailRecord, type NativeAgent, type NativeClaim, type Operation,
+import { ReceiverError, type DeviceHost, type DeviceRow, type Inspection, type MailRecord, type NativeAgent, type NativeClaim, type Operation,
   type ReceiverReplies, type Request, type Urgency } from "./types.ts";
 
 export function record(value: unknown): Request {
@@ -266,6 +266,36 @@ export async function hamMessage(agent: NativeAgent, id: string, cwd: string): P
     cli(cwd, "inbox", "read", "--message", id, "--verbose"), undefined, root));
   const row = array(reply.messages)[0];
   return row === undefined ? undefined : mailRecord(record(row), agent.terminal_id);
+}
+
+/** `device board --json` as the Devices tab shows it. Odd fields show as empty instead of failing the board. */
+export function deviceHosts(value: unknown): DeviceHost[] {
+  const count = (raw: unknown) => typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+  return array(record(value).hosts).map(entry => {
+    const host = record(entry), limit = typeof host.emu_limit === "object" && host.emu_limit ? record(host.emu_limit) : {};
+    const error = typeof host.error === "object" && host.error ? `${plain(record(host.error).code)}: ${plain(record(host.error).message)}` : plain(host.error);
+    return {
+      host: plain(host.host), fresh: host.fresh !== false, error,
+      emulators: { in_use: count(limit.in_use), limit: count(limit.limit) },
+      devices: (Array.isArray(host.devices) ? host.devices : []).map((item): DeviceRow => {
+        const row = record(item), holder = typeof row.holder === "object" && row.holder ? record(row.holder) : undefined;
+        const pid = count(row.process_pid);
+        return {
+          host: plain(row.host) || plain(host.host), platform: plain(row.platform) || "unknown",
+          device_id: plain(row.device_id) || (pid === null ? "?" : `pid ${pid}`), label: plain(row.label), observed: plain(row.observed_state) || "unknown",
+          holder: holder ? { alias: plain(holder.alias) || plain(holder.agent_id).slice(0, 8) || "?", pane: plain(holder.pane_id),
+            repo: plain(holder.repo_id), live: holder.live !== false && holder.active !== false } : null,
+          claimed_at: count(row.claimed_at), claim: row.claim_state === "held" || row.claim_state === "stale" ? row.claim_state : null,
+          finding: plain(row.finding) || null,
+        };
+      }),
+    };
+  });
+}
+/** Device occupancy across the registered hosts. Read only: claims are made with `ham device claim`. */
+export async function hamDevices(cwd: string): Promise<DeviceHost[]> {
+  const root = await findRoot();
+  return deviceHosts(await runJSON("devices", process.env.HERDR_AGENT_PYTHON || "python3", cli(cwd, "device", "board", "--json"), undefined, root));
 }
 
 export async function callReceiver<O extends Operation>(operation: O, data: Request): Promise<ReceiverReplies[O]> {

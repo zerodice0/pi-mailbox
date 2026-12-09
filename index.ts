@@ -12,11 +12,11 @@
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { BOARD_KEYS, FOCUS_KEY, MOVE_KEYS } from "./src/board.ts";
+import { BOARD_KEYS } from "./src/board.ts";
 import { watchUpdates } from "./src/updates.ts";
 import { mailCard, parseBundle } from "./src/card.ts";
 import { PiMailbox, type Backend } from "./src/core.ts";
-import { callReceiver, hamAvailable, hamHistory, hamMessage, insideHerdr } from "./src/ham.ts";
+import { callReceiver, hamAvailable, hamDevices, hamHistory, hamMessage, insideHerdr } from "./src/ham.ts";
 import { LocalMailbox, localRecord, type Sender, type StoredMessage } from "./src/local.ts";
 
 type Reply = { content: { type: "text"; text: string }[]; details: Record<string, unknown> };
@@ -24,7 +24,7 @@ const reply = (value: unknown): Reply =>
   ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], details: {} });
 
 export const hamBackend: Backend = { name: "ham", client: "pi", call: callReceiver, eligible: insideHerdr,
-  history: hamHistory, message: hamMessage };
+  history: hamHistory, message: hamMessage, devices: hamDevices };
 
 export function localBackend(local: () => LocalMailbox): Backend {
   return {
@@ -57,11 +57,11 @@ function line(message: StoredMessage): string {
 const USAGE = [
   "/mail, alt+m, ctrl+shift+m    toggle this session's mailbox panel (view only; drag its title to move,",
   "                              click a tab to switch, click the chosen row or its detail to read it in full)",
-  "alt+shift+m                   give the keyboard to the panel: ↑↓ choose, tab switches tabs, enter reads, esc returns",
-  "alt+shift+↑ / alt+shift+↓     choose the previous/next message without leaving the editor",
   "/mail board [on|off|reset]    show, hide, or move the panel back above the editor",
   "/mail history                 show the panel on its History tab (mail this session received and sent)",
-  "/mail read [id]               read a message in full: the chosen one, or the one whose ID starts with <id>",
+  "/mail devices                 show the panel on its Devices tab (HAM: who holds which test device; view only)",
+  "/mail read [inbox|history]    browse mail: ↑↓ choose, tab switches Inbox/History, enter reads in full, esc closes",
+  "/mail read <id>               read the message whose ID starts with <id> in full (esc goes back to the list)",
   "/mail why                     why queued mail is or is not being processed right now",
   "/mail agents                  list pi sessions you can address",
   "/mail send <to> [--fyi] <text>  queue mail for another pi session (as the user)",
@@ -108,19 +108,13 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
   // alt+m works everywhere. Linux input methods (fcitx5/IBus) may take ctrl+shift combinations.
   for (const key of BOARD_KEYS)
     pi.registerShortcut(key, { description: "Toggle the mailbox board (view only)", handler: async ctx => openBoard(ctx) });
-  // Neither handler awaits the panel: it stays open until hidden.
-  pi.registerShortcut(FOCUS_KEY, { description: "Give the keyboard to the mailbox panel, or back to the editor",
-    handler: async ctx => { mailbox.focusMailbox(ctx).catch(error => ctx.ui.notify(`mailbox board: ${String(error)}`, "error")); } });
-  for (const [key, direction] of Object.entries(MOVE_KEYS))
-    pi.registerShortcut(key as keyof typeof MOVE_KEYS, { description: `Choose the ${direction < 0 ? "previous" : "next"} message in the mailbox panel`,
-      handler: async () => mailbox.moveMailbox(direction) });
   pi.registerCommand("mail", {
     description: "Mailbox: show, send, reply, amend or cancel mail between pi sessions",
     handler: async (args, ctx) => { await command(args.trim(), ctx); },
   });
 
   // The board stays open until hidden; awaiting it would hold pi's command queue the whole time.
-  function openBoard(ctx: ExtensionContext, action?: "toggle" | "on" | "off" | "reset", tab?: "inbox" | "history"): void {
+  function openBoard(ctx: ExtensionContext, action?: "toggle" | "on" | "off" | "reset", tab?: "inbox" | "history" | "devices"): void {
     mailbox.showMailbox(ctx, action, tab).catch(error => ctx.ui.notify(`mailbox board: ${String(error)}`, "error"));
   }
 
@@ -136,6 +130,11 @@ export default async function piMailbox(pi: ExtensionAPI): Promise<void> {
       return;
     }
     if (verb === "history" || verb === "inbox") { openBoard(ctx, "on", verb); return; }
+    if (verb === "devices") {
+      if (kind !== "ham") return notify("Device occupancy comes from HAM; this session uses the local mailbox.", "warning");
+      openBoard(ctx, "on", "devices");
+      return;
+    }
     // Looking the message up may ask the backend; the reader itself is never awaited.
     if (verb === "read") return mailbox.read(ctx, rest[0]);
     if (verb === "help") return notify(USAGE);

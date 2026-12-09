@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, mock, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +6,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { PiMailbox, DRAFT_RECHECK_MS, STALE_TURN_MS, TRACE_HEARTBEAT_MS, TRACE_INPUT_MS, acceptedEntry, isTyping, statusText, type Timers } from "../src/core.ts";
 import { TRACE_LIMIT, Trace, inputKind } from "../src/trace.ts";
 import { parseReply } from "../src/ham.ts";
+import type { MailReader } from "../src/reader.ts";
+
+// pi provides pi-tui at run time; overlays only need these two here.
+mock.module("@earendil-works/pi-tui", () => ({ matchesKey: (data: string, key: string) => data === key,
+  visibleWidth: (text: string) => [...text.replace(/\x1b\[[0-9;]*m/g, "")].length }));
 import type { Call, ClaimBundle, Inspection, NativeMessage, UrgentItem } from "../src/types.ts";
 
 const SESSION = "/tmp/pi-session.jsonl";
@@ -59,6 +64,7 @@ class Harness {
   context: ExtensionContext;
   mailbox: PiMailbox;
   handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+  overlays: unknown[] = [];
 
   constructor() {
     directories.push(this.directory);
@@ -70,7 +76,14 @@ class Harness {
       abort: () => { this.aborts++; },
       ui: { setStatus: (_key: string, text: string | undefined) => { this.statuses.push(text); },
         notify: (message: string) => { this.notes.push(message); }, getEditorText: () => this.editor,
-        onTerminalInput: (listener: (data: string) => void) => { this.type = listener; return () => undefined; } },
+        onTerminalInput: (listener: (data: string) => void) => { this.type = listener; return () => undefined; },
+        // Overlays are built at once and kept, so a test can look at what was opened.
+        custom: async (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => unknown) => {
+          let close!: () => void;
+          const closed = new Promise<void>(done => { close = done; });
+          this.overlays.push(await factory({ terminal: { columns: 120, rows: 40 }, requestRender: () => undefined }, {}, {}, () => close()));
+          return closed;
+        } },
     } as unknown as ExtensionContext;
     const pi = {
       sendMessage: (message: NativeMessage, options: unknown) => { this.sent.push({ message, options }); },
@@ -631,10 +644,10 @@ test("the history is fetched for this session on request, shown through the snap
   expect(harness.notes).toEqual(["No mail in this session's mailbox matches zzzz."]);
   harness.mode = "json";
   await harness.mailbox.read(harness.context, "m-1");
-  expect(harness.notes.at(-1)).toBe("The mailbox reader needs interactive mode.");
+  expect(harness.notes.at(-1)).toBe("The mail browser needs interactive mode.");
 });
 
-test("/mail read finds its message: by ID in the waiting mail then the history, else the first waiting, else the newest", async () => {
+test("/mail read opens the browser: by ID in the full view, else on the waiting mail, else on the history", async () => {
   const harness = new Harness();
   await harness.start();
   const record = (id: string) => ({ message_id: id, thread_id: id, kind: "action", urgency: null, subject: "", sender: "host/a", recipient: "host/b",
@@ -648,22 +661,31 @@ test("/mail read finds its message: by ID in the waiting mail then the history, 
   const waiting = (id: string, urgency: "amend" | null = null) => ({ message_id: id, thread_id: id, kind: "action", urgency,
     target_message_id: urgency ? "target-1" : null, sender: "host/a", subject: "s", preview: "p", state: "queued", created_at: urgency ? 5 : 9 });
   Object.assign(harness.mailbox, { state: inspection({ queued_total: 2, has_action: true, inbox: [waiting("wait-1"), waiting("wait-2", "amend")] }) });
-  const where = async (reference?: string) => {
-    const found = await harness.mailbox.locate(harness.context, reference);
-    return found && [found.tab, found.list[found.index].message_id, found.list.length];
-  };
-  expect(await where()).toEqual(["inbox", "wait-2", 2]);                // the panel's order: the amend first
+  const where = (reference: string) => harness.mailbox.locate(harness.context, reference);
+  expect(await where("wait-1")).toEqual({ tab: "inbox", id: "wait-1" });
   expect(fetches).toBe(0);                                              // waiting mail needs no history
-  expect(await where("wait-1")).toEqual(["inbox", "wait-1", 2]);
-  const found = await harness.mailbox.locate(harness.context, "wait-2");
-  expect(found?.list[found.index]).toMatchObject({ reply_to: "target-1", preview: "p", direction: "in" });
-  expect(found?.list[found.index].body).toBeUndefined();                // only a preview until the reader loads it
-  expect(await where("hist-1")).toEqual(["history", "hist-1", 2]);
+  expect(await where("hist-1")).toEqual({ tab: "history", id: "hist-1" });
   expect(await where("nope")).toBeUndefined();
 
-  // Nothing waiting: the newest message of the history.
+  const opened = async (reference?: string) => {
+    const before = harness.overlays.length, notes = harness.notes.length;
+    await harness.mailbox.read(harness.context, reference);
+    for (let tries = 0; tries < 50 && harness.overlays.length === before; tries++) await new Promise(done => setTimeout(done, 1));
+    const reader = harness.overlays.at(-1) as MailReader;
+    expect(harness.notes.slice(notes)).toEqual([]);
+    reader.render(100);                                                 // the choice settles on the first frame
+    return reader.selection();
+  };
+  expect(await opened()).toEqual({ tab: "inbox", id: "wait-2", full: false });         // the panel's order: the amend first
+  expect(await opened("inbox")).toEqual({ tab: "inbox", id: "wait-2", full: false });
+  expect(await opened("wait-1")).toEqual({ tab: "inbox", id: "wait-1", full: true });
+  expect(await opened("hist-1")).toEqual({ tab: "history", id: "hist-1", full: true });
+  expect(await opened("history")).toEqual({ tab: "history", id: "hist-2", full: false });
+  expect((harness.overlays.at(-2) as MailReader).render(100).join("\n")).toContain("hist-1");
+
+  // Nothing waiting: the history, newest first.
   Object.assign(harness.mailbox, { state: inspection() });
-  expect(await where()).toEqual(["history", "hist-2", 2]);
+  expect(await opened()).toEqual({ tab: "history", id: "hist-2", full: false });
 
   // A load that is already running is joined instead of searching a list that is not there yet.
   Object.assign(harness.mailbox, { history: undefined, historyAt: 0 });
@@ -674,7 +696,7 @@ test("/mail read finds its message: by ID in the waiting mail then the history, 
   expect(harness.mailbox.snapshot().historyLoading).toBe(true);
   release();
   await running;
-  expect(await asked).toEqual(["history", "hist-1", 2]);
+  expect(await asked).toEqual({ tab: "history", id: "hist-1" });
   expect(fetches).toBe(1);
 
   // A load that finishes after the session stopped leaves nothing behind.
@@ -686,11 +708,4 @@ test("/mail read finds its message: by ID in the waiting mail then the history, 
   release();
   await late;
   expect(harness.mailbox.snapshot().history).toBeUndefined();
-});
-
-test("the panel shortcuts do nothing while the panel is closed", () => {
-  const harness = new Harness();
-  expect(() => harness.mailbox.moveMailbox(1)).not.toThrow();
-  expect(() => harness.mailbox.moveMailbox(-1)).not.toThrow();
-  expect(harness.notes).toEqual([]);
 });

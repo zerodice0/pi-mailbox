@@ -33,6 +33,23 @@ export interface MailRecord {
   created_at: number; delivered_at: number | null; handled_at: number | null;
   body?: string; preview?: string;
 }
+/** One device on HAM's device board: who holds it, if anyone, and what the host sees. */
+export interface DeviceRow {
+  host: string; platform: string;
+  /** Serial, UDID or `emulator-<port>`; a process ID when the port is unknown. */
+  device_id: string; label: string;
+  /** `attached`, `offline`, `booted`, `running`, `not seen` or `unknown`. */
+  observed: string;
+  holder: { alias: string; pane: string; repo: string; live: boolean } | null;
+  claimed_at: number | null; claim: "held" | "stale" | null;
+  /** `stale`, `missing` or `unclaimed`: what does not add up between claims and observation. */
+  finding: string | null;
+}
+export interface DeviceHost {
+  host: string; fresh: boolean; error: string;
+  emulators: { in_use: number | null; limit: number | null };
+  devices: DeviceRow[];
+}
 export interface Inspection {
   thresholds: Thresholds; role: "main" | "worker" | null; turn_state: string; wake_count: number;
   pending_claims: NativeClaim[]; has_action: boolean; coalesce_until: number; skip_input_quiet?: boolean;

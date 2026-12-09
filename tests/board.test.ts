@@ -2,10 +2,10 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BOARD_KEYS, BOTTOM, FOCUS_KEY, MOVE_KEYS, MailboxBoard, WIDTH, age, boardOptions, loadPosition, ordered, savePosition, who,
+import { BOARD_KEYS, BOTTOM, MailboxBoard, WIDTH, age, boardOptions, hostName, loadPosition, ordered, savePosition, who,
   type BoardSnapshot, type Tab } from "../src/board.ts";
-import { HISTORY_LIMIT, collectHistory, historyOf, mailRecord } from "../src/ham.ts";
-import { MailReader, READER_WIDTH, bodyRows, readerSize, type ReaderKey } from "../src/reader.ts";
+import { HISTORY_LIMIT, collectHistory, deviceHosts, historyOf, mailRecord } from "../src/ham.ts";
+import { MailReader, READER_WIDTH, bodyRows, listSize, readerSize, type BrowserLists, type ReaderKey } from "../src/reader.ts";
 import { cardLines, mailCard, parseBundle } from "../src/card.ts";
 import type { InboxItem, MailRecord } from "../src/types.ts";
 
@@ -52,7 +52,7 @@ test("queue order puts cancel, amend, action, then FYI first; the detail follows
   const { board } = harness(items, { urgent: new Set(["message-3-0000", "message-4-0000"]) });
   const text = board.render(WIDTH).map(strip);
   expect(text[0]).toContain("4 queued · 2 urgent");
-  expect(text[1]).toMatch(/^│ Inbox 4  ·  History +│$/);
+  expect(text[1]).toMatch(/^│ Inbox 4  ·  History  ·  Devices +│$/);
   expect(text[3]).toMatch(/^│ › ✗ cancel sender-4 +body 4 +8m │$/);
   expect(text.some(line => line.includes("✗ cancel from rogallyx/sender-4"))).toBe(true);
   expect(text.some(line => line.includes("↳ cancels message-"))).toBe(true);
@@ -237,7 +237,7 @@ test("the History tab lists received and sent mail; clicks switch tabs, choose a
     requestRender: () => undefined, moved: () => undefined, now: () => NOW, open: (tab, id) => { opened.push([tab, id]); },
     tabbed: tab => { tabs.push(tab); } });
   let text = board.render(WIDTH).map(strip);
-  expect(text[1]).toMatch(/^│ Inbox 2  ·  History +│$/);
+  expect(text[1]).toMatch(/^│ Inbox 2  ·  History  ·  Devices +│$/);
   expect(text.some(line => line.includes("click to read in full"))).toBe(true);
   expect(board.selection()).toEqual({ tab: "inbox", id: "message-2-0000" });
 
@@ -291,8 +291,9 @@ test("the reader shows a message in full, scrolls, steps through its list and cl
   const long = Array.from({ length: 60 }, (_, index) => index === 30 ? "" : `line ${index} of the body`).join("\n");
   const overlay = { width: READER_WIDTH };
   const terminal = { columns: 120, rows: 40 };
-  const reader = new MailReader({ items: [mail(1, { subject: "long one", body: long, reply_to: "parent-0-0000", thread_id: "thread-0-0000" }),
-    mail(2, { direction: "out", body: "short\x1b]0;evil\x07\ttabbed" })], index: 0, label: "history", backend: "ham", overlay,
+  const history = [mail(1, { subject: "long one", body: long, reply_to: "parent-0-0000", thread_id: "thread-0-0000" }),
+    mail(2, { direction: "out", body: "short\x1b]0;evil\x07\ttabbed" })];
+  const reader = new MailReader({ lists: () => ({ inbox: [], history }), tab: "history", full: true, backend: "ham", overlay,
     terminal: () => terminal, measure: text => { measured++; return measure(text); }, matches: (data, key) => data === key,
     requestRender: () => { renders++; }, close: () => { closed++; }, now: () => NOW });
   const size = readerSize(terminal.columns, terminal.rows);
@@ -300,13 +301,13 @@ test("the reader shows a message in full, scrolls, steps through its list and cl
   let lines = reader.render(size.width);
   let text = lines.map(strip);
   expect(text.every(line => measure(line) === size.width)).toBe(true);
-  expect(text[0]).toMatch(/^╭─ mail 1\/2 ─+ history · HAM ─╮$/);
+  expect(text[0]).toMatch(/^╭─ mail 1\/2 ─+ History · HAM ─╮$/);
   expect(text[1]).toContain("● action  from rogallyx/sender-1");
   expect(text[2]).toContain("to rogallyx/me  received · handled via wake");
   expect(text[3]).toContain("· 1h · replies to parent-0 · thread thread-0");
   expect(text[4]).toContain("long one");
   expect(text.filter(line => line.includes("of the body")).length).toBe(26);
-  expect(text.at(-2)).toMatch(/↑↓ scroll · ←→ other mail · esc close +1–26 of 60 │$/);
+  expect(text.at(-2)).toMatch(/↑↓ scroll · ←→ other mail · esc list · q close +1–26 of 60 │$/);
 
   const cost = measured;
   expect(reader.render(size.width)).toBe(lines);                       // an unchanged frame is not drawn again
@@ -328,13 +329,18 @@ test("the reader shows a message in full, scrolls, steps through its list and cl
   expect(text[2]).toContain("sent · handled");
   expect(text.some(line => line.includes("short ]0;evil   tabbed"))).toBe(true);   // control characters never reach the terminal
   expect(reader.render(size.width).join("")).not.toContain("\x1b]0");
-  expect(text.at(-2)).toMatch(/│ ←→ other mail · esc close +│$/);
+  expect(text.at(-2)).toMatch(/│ ←→ other mail · esc list · q close +│$/);
   expect(press("right")[0]).toContain("mail 2/2");
   expect(press("left")[0]).toContain("mail 1/2");
   reader.handleInput("x");                                             // other keys do nothing; the reader is modal
   expect(closed).toBe(0);
+  reader.handleInput("escape");                                        // back to the list, still on the same message
+  expect(closed).toBe(0);
+  expect(reader.selection()).toEqual({ tab: "history", id: "history-1-0000", full: false });
   reader.handleInput("escape");
   expect(closed).toBe(1);
+  reader.handleInput("q");
+  expect(closed).toBe(2);
 
   // A smaller terminal narrows the overlay on the next frame.
   terminal.columns = 60; terminal.rows = 20;
@@ -350,12 +356,13 @@ test("the reader loads the full text of waiting mail and says so when it cannot"
   let resolve!: (value: MailRecord | undefined) => void, renders = 0;
   const asked: string[] = [];
   const waiting = (index: number): MailRecord => ({ ...mail(index, { state: "queued", via: null, subject: "kept subject" }), body: undefined, preview: `preview ${index}…` });
-  const reader = new MailReader({ items: [waiting(1), waiting(2)], index: 0, label: "waiting", backend: "local", overlay: {},
+  const inbox = [waiting(1), waiting(2)];
+  const reader = new MailReader({ lists: () => ({ inbox }), tab: "inbox", full: true, backend: "local", overlay: {},
     load: item => { asked.push(item.message_id); return item.message_id.startsWith("history-1") ? new Promise(done => { resolve = done; }) : Promise.reject(new Error("mailbox: cli_timeout: child exceeded")); },
     terminal: () => ({ columns: 120, rows: 40 }), measure, matches: (data, key) => data === key, requestRender: () => { renders++; },
     close: () => undefined, now: () => NOW });
   let text = reader.render(100).map(strip).join("\n");
-  expect(text).toContain("waiting · local");
+  expect(text).toContain("Inbox · local");
   expect(text).toContain("preview 1…");
   expect(text).toContain("Loading the full text…");
   reader.render(100);
@@ -370,6 +377,7 @@ test("the reader loads the full text of waiting mail and says so when it cannot"
   expect(text).not.toContain("Loading");
 
   reader.handleInput("right");
+  reader.render(100);                                                  // the frame that shows a message asks for it
   await new Promise(done => setTimeout(done, 0));
   text = reader.render(100).map(strip).join("\n");
   expect(text).toContain("preview 2…");
@@ -446,9 +454,11 @@ test("text from other processes never carries control characters to the terminal
   const history = board.render(WIDTH);
   expect(escapes(history)).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
   expect(history.every(line => measure(line.replace(/[\x00-\x1f]/g, "")) >= WIDTH)).toBe(true);
-  const reader = new MailReader({ items: state.history!, index: 0, label: "history", backend: "ham", overlay: {},
+  const reader = new MailReader({ lists: () => ({ inbox: [], history: state.history }), tab: "history", backend: "ham", overlay: {},
     terminal: () => ({ columns: 120, rows: 40 }), measure, matches: (data, key) => data === key, requestRender: () => undefined,
     close: () => undefined, now: () => NOW });
+  expect(escapes(reader.render(100))).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  reader.handleInput("enter");
   expect(escapes(reader.render(100))).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
   // HAM rows are cleaned as they become records.
   const record = mailRecord({ message_id: "m\x1b1", sender: "agent", sender_label: "la\x07bel", sender_context: { host: "ho\x1bst", terminal_id: "t" },
@@ -471,8 +481,8 @@ test("the history tab says when a refresh failed, redraws when a message's state
 
   let measured = 0;
   const long = Array.from({ length: 200 }, (_, index) => `line ${index} `.repeat(12)).join("\n");
-  const reader = new MailReader({ items: [mail(1, { body: long, urgency: "amend", reply_to: "target-0-0000" }), { ...mail(2), body: undefined, preview: "p" }],
-    index: 0, label: "history", backend: "ham", overlay: {}, terminal: () => ({ columns: 120, rows: 40 }),
+  const scrolled = [mail(1, { body: long, urgency: "amend", reply_to: "target-0-0000" }), { ...mail(2), body: undefined, preview: "p" }];
+  const reader = new MailReader({ lists: () => ({ inbox: [], history: scrolled }), tab: "history", full: true, backend: "ham", overlay: {}, terminal: () => ({ columns: 120, rows: 40 }),
     measure: value => { measured++; return measure(value); }, matches: (data, key) => data === key, requestRender: () => undefined,
     close: () => undefined, now: () => NOW });
   expect(reader.render(100).map(strip)[3]).toContain("adds to target-0");
@@ -504,58 +514,153 @@ test("HAM history follows thread pages until this terminal has enough messages o
   expect(await collectHistory("term_other", async () => pageOf(1, 3))).toEqual([]);
 });
 
-test("with the keyboard the panel chooses, switches tabs, opens and gives the keyboard back; unfocused it shows no key hint", () => {
-  const opened: [Tab, string][] = [], tabs: Tab[] = [];
-  let focused = false, blurred = 0, renders = 0;
-  const state: BoardSnapshot = { backend: "ham", items: Array.from({ length: 8 }, (_, index) => item(index + 1)), urgent: new Set(), processing: false,
-    history: [mail(1), mail(2), mail(3)] };
-  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
-    requestRender: () => { renders++; }, moved: () => undefined, now: () => NOW, open: (tab, id) => { opened.push([tab, id]); },
-    tabbed: tab => { tabs.push(tab); }, focused: () => focused, blur: () => { blurred++; focused = false; }, matches: (data, key) => data === key });
-  expect([FOCUS_KEY, Object.keys(MOVE_KEYS)]).toEqual(["alt+shift+m", ["alt+shift+up", "alt+shift+down"]]);   // alt+up/down belong to pi
-  const plain = board.render(WIDTH);
-  expect(plain.map(strip).join("\n")).not.toContain("esc back");
-  focused = true;                                                       // focus is part of what a frame shows
-  const lit = board.render(WIDTH);
-  expect(lit).not.toBe(plain);
-  expect(lit.length).toBe(plain.length);                                // the hint takes the blank row: the panel does not jump
-  expect(strip(lit.at(-2)!)).toContain("↑↓ choose · tab switch · enter read · esc back");
-  expect(lit[0]).not.toBe(plain[0]);                                    // the title lights up
+test("the browser lists mail with the chosen message below it, switches tabs and opens one in the full view", async () => {
+  const asked: string[] = [], tabs: string[] = [];
+  let closed = 0;
+  const waiting = (index: number): MailRecord => ({ ...mail(index, { state: "queued", via: null, subject: `subject ${index}` }), body: undefined, preview: `preview ${index}` });
+  const lists: BrowserLists = { inbox: [waiting(1), waiting(2), waiting(3)] };
+  const reader = new MailReader({ lists: () => lists, tab: "inbox", backend: "ham", overlay: {}, loadDelay: 20,
+    load: async item => { asked.push(item.message_id); return { ...item, body: `full text of ${item.message_id}` }; },
+    tabbed: tab => { tabs.push(tab); }, terminal: () => ({ columns: 120, rows: 40 }), measure, matches: (data, key) => data === key,
+    requestRender: () => undefined, close: () => { closed++; }, now: () => NOW });
+  const size = readerSize(120, 40), split = listSize(size.body);
+  expect(split).toEqual({ list: 9, body: 15 });
+  let text = reader.render(size.width).map(strip);
+  expect(text.every(line => measure(line) === size.width)).toBe(true);
+  expect(text[0]).toMatch(/^╭─ mail ─+ HAM ─╮$/);
+  expect(text[1]).toMatch(/^│ Inbox 3  ·  History +1 of 3 │$/);
+  expect(text[2]).toMatch(/^│ › ● action sender-1 +subject 1 +1h │$/);
+  expect(text[3]).toMatch(/^│   ● action sender-2 +subject 2 +2h │$/);
+  expect(text.some(line => line.includes("● action  from rogallyx/sender-1"))).toBe(true);
+  expect(text.some(line => line.includes("preview 1"))).toBe(true);
+  expect(text.at(-2)).toMatch(/│ ↑↓ choose · tab inbox\/history · enter full view · esc close +│$/);
+  // The list view stands as tall as the full view.
+  const listHeight = text.length;
 
-  const chosen = () => { board.render(WIDTH); return board.selection(); };
-  expect(chosen()).toEqual({ tab: "inbox", id: "message-8-0000" });
-  board.handleInput("down"); board.handleInput("j");
-  expect(chosen().id).toBe("message-6-0000");
-  board.handleInput("up");
-  expect(chosen().id).toBe("message-7-0000");
-  for (let step = 0; step < 12; step++) board.handleInput("down");      // past the six-row window, clamped at the last
-  expect(chosen().id).toBe("message-1-0000");
-  expect(board.render(WIDTH).map(strip).some(line => line.includes("› ● action sender-1"))).toBe(true);
-  board.handleInput("enter");
-  expect(opened).toEqual([["inbox", "message-1-0000"]]);
+  // Moving through the list fetches only the message the choice rests on.
+  reader.handleInput("down"); reader.render(size.width);
+  reader.handleInput("down"); reader.render(size.width);
+  await new Promise(done => setTimeout(done, 40));
+  expect(asked).toEqual(["history-3-0000"]);
+  text = reader.render(size.width).map(strip);
+  expect(text[1]).toContain("3 of 3");
+  expect(text.some(line => line.includes("full text of history-3-0000"))).toBe(true);
 
-  board.handleInput("tab");
+  // A message that leaves the list hands the choice to its neighbour.
+  lists.inbox = lists.inbox.slice(0, 2);
+  text = reader.render(size.width).map(strip);
+  expect(reader.selection()).toEqual({ tab: "inbox", id: "history-2-0000", full: false });
+  expect(text[1]).toMatch(/Inbox 2 .* 2 of 2 │$/);
+
+  // enter opens the full view; esc comes back to the list.
+  reader.handleInput("enter");
+  text = reader.render(size.width).map(strip);
+  expect(text[0]).toMatch(/^╭─ mail 2\/2 ─+ Inbox · HAM ─╮$/);
+  expect(text.length).toBe(listHeight);                                // switching views does not resize the overlay
+  reader.handleInput("escape");
+  expect(reader.selection().full).toBe(false);
+  expect(closed).toBe(0);
+
+  // tab switches to the history, which is asked for and shows as loading until it arrives.
+  reader.handleInput("tab");
   expect(tabs).toEqual(["history"]);
-  expect(chosen()).toEqual({ tab: "history", id: "history-1-0000" });
-  board.handleInput("k"); board.handleInput("down");
-  board.handleInput("enter");
-  expect(opened.at(-1)).toEqual(["history", "history-2-0000"]);
-  board.handleInput("left");
-  expect(chosen()).toEqual({ tab: "inbox", id: "message-1-0000" });     // each tab kept its choice
+  lists.historyLoading = true;
+  expect(reader.render(size.width).map(strip).join("\n")).toContain("Loading history…");
+  lists.historyLoading = false;
+  lists.history = [mail(1, { subject: "newest" }), mail(2, { direction: "out", recipient: "winmini/blue-owl", body: "x\n".repeat(40) }), mail(3)];
+  text = reader.render(size.width).map(strip);
+  expect(text[1]).toMatch(/^│ Inbox 2  ·  History +1 of 3 │$/);
+  expect(text[2]).toMatch(/^│ › ← action sender-1 +newest +1h │$/);
+  expect(text[3]).toMatch(/^│   → action blue-owl +x x x/);
 
-  const before = renders;
-  board.handleInput("x"); board.handleInput("a");                       // other keys do nothing and never reach the editor
-  expect(renders).toBe(before);
-  board.handleInput("escape");
-  board.handleInput(FOCUS_KEY);
-  expect(blurred).toBe(2);
-  expect(board.render(WIDTH).map(strip).join("\n")).not.toContain("esc back");
+  // Mouse: a click chooses a row, a click on the chosen row opens it; the wheel chooses over the list and scrolls below it.
+  reader.handleMouse(mouse("press", 3, 0, 0) as never);
+  expect(reader.selection()).toEqual({ tab: "history", id: "history-2-0000", full: false });
+  text = reader.render(size.width).map(strip);
+  expect(text.at(-2)).toContain("pgup/pgdn scroll");
+  expect(text.at(-2)).toMatch(/1–\d+ of 40 │$/);
+  reader.handleMouse(mouse("wheel", 20, 0, 0, { wheelDelta: 1 }) as never);
+  expect(reader.render(size.width).map(strip).at(-2)).toMatch(/4–\d+ of 40 │$/);
+  reader.handleMouse(mouse("wheel", 2, 0, 0, { wheelDelta: 1 }) as never);
+  expect(reader.selection().id).toBe("history-3-0000");
+  reader.render(size.width);
+  reader.handleMouse(mouse("press", 4, 0, 0) as never);
+  expect(reader.selection()).toEqual({ tab: "history", id: "history-3-0000", full: true });
+  reader.handleInput("escape");
+  reader.render(size.width);
+  reader.handleMouse(at(mouse("press", 1, 0, 0), 3) as never);          // the Inbox label
+  expect(reader.selection().tab).toBe("inbox");
+  reader.handleInput("escape");
+  expect(closed).toBe(1);
 
-  // The direct shortcuts move the choice without focus; an empty list is left alone.
-  board.move(-1);
-  expect(chosen().id).toBe("message-2-0000");
-  state.items = [];
-  board.move(1); board.handleInput("enter");
-  expect(chosen()).toEqual({ tab: "inbox", id: undefined });
-  expect(opened.length).toBe(2);
+  // An empty inbox says so; enter has nothing to open.
+  const empty = new MailReader({ lists: () => ({ inbox: [] }), tab: "inbox", backend: "local", overlay: {}, terminal: () => ({ columns: 120, rows: 40 }),
+    measure, matches: (data, key) => data === key, requestRender: () => undefined, close: () => undefined, now: () => NOW });
+  expect(empty.render(100).map(strip).join("\n")).toContain("No mail waiting");
+  empty.handleInput("enter");
+  expect(empty.selection().full).toBe(false);
+});
+
+test("the Devices tab shows who holds which device on the registered hosts, view only, and only with HAM", () => {
+  const raw = { hosts: [
+    { host: "rogallyx", fresh: true, error: null, emu_limit: { limit: 3, in_use: 0 }, devices: [] },
+    { host: "geom-eungoms-Mac-Studio-2", fresh: false, error: "emulator_processes: observation unavailable", emu_limit: {}, devices: [] },
+    { host: "winmini", fresh: true, error: null, devices: [
+      { host: "winmini", platform: "android-device", device_id: "R3CR30K5JVR", label: null, holder: null, claimed_at: null, claim_state: null,
+        observed_state: "attached", finding: "unclaimed" }] },
+    { host: "zerodice0-macbook-4", fresh: true, error: null, devices: [
+      { host: "zerodice0-macbook-4", platform: "android-device", device_id: "R59W501N52W", label: "SM-A245N",
+        holder: { agent_id: "13653115", alias: "blue-fox", pane_id: "w99:p1", repo_id: "git:github.com/edgedx-ai/monitor_mobile", active: true, live: true },
+        claimed_at: NOW / 1000 - 5400, claim_state: "held", observed_state: "attached", finding: null },
+      { host: "zerodice0-macbook-4", platform: "unknown", device_id: null, process_pid: 4242, label: "ev\x1bil", holder: { alias: "gone", live: false },
+        claimed_at: null, claim_state: "stale", observed_state: "running", finding: "stale" }] }] };
+  const hosts = deviceHosts(raw);
+  expect(hosts.map(host => [host.host, host.fresh, host.devices.length])).toEqual([["rogallyx", true, 0], ["geom-eungoms-Mac-Studio-2", false, 0],
+    ["winmini", true, 1], ["zerodice0-macbook-4", true, 2]]);
+  expect(hosts[3].devices[1]).toMatchObject({ device_id: "pid 4242", label: "ev il", holder: { alias: "gone", live: false }, claim: "stale" });
+  expect(hostName("geom-eungoms-Mac-Studio-2")).toBe("Mac-Studio-2");
+  expect(hostName("zerodice0-macbook-4")).toBe("macbook-4");
+
+  const opened: string[] = [], tabs: Tab[] = [];
+  const state: BoardSnapshot = { backend: "ham", items: [], urgent: new Set(), processing: false };
+  const board = new MailboxBoard({ snapshot: () => state, overlay: boardOptions(), terminal: () => ({ columns: 200, rows: 50 }), measure,
+    requestRender: () => undefined, moved: () => undefined, now: () => NOW, open: (_tab, id) => { opened.push(id); }, tabbed: tab => { tabs.push(tab); } });
+  board.render(WIDTH);
+  board.handleMouse(at(mouse("press", 1, 0, 0), 26));                  // the Devices label
+  expect(tabs).toEqual(["devices"]);
+  state.devicesLoading = true;
+  expect(board.render(WIDTH).map(strip).join("\n")).toContain("Loading devices…");
+  state.devicesLoading = false;
+  state.devices = hosts.slice(0, 2);
+  let text = board.render(WIDTH).map(strip);
+  expect(text.join("\n")).toContain("No devices attached");
+  expect(text.join("\n")).toContain("2 hosts · not reporting: Mac-Studio-2");
+
+  state.devices = hosts;
+  text = board.render(WIDTH).map(strip);
+  expect(text.every(line => measure(line) === WIDTH)).toBe(true);
+  expect(text[3]).toMatch(/^│ › ○ winmini +R3CR30K5JVR +free +│$/);
+  expect(text[4]).toMatch(/^│   ● macbook-4 +SM-A245N +blue-fox +1h │$/);
+  expect(text[5]).toMatch(/^│   ! macbook-4 +ev il +gone +│$/);
+  expect(text.join("\n")).toContain("attached, nobody holds it");
+  board.handleMouse(mouse("press", 4, 0, 0));
+  text = board.render(WIDTH).map(strip);
+  expect(text.some(line => /● held  android-device +macbook-4 │$/.test(line))).toBe(true);
+  expect(text.some(line => line.includes("R59W501N52W  SM-A245N · attached"))).toBe(true);
+  expect(text.some(line => line.includes("by blue-fox w99:p1 · 1h"))).toBe(true);
+  expect(text.some(line => line.includes("monitor_mobile"))).toBe(true);
+  board.handleMouse(mouse("press", 4, 0, 0));                           // a device is not mail: nothing opens
+  board.handleMouse(mouse("wheel", 4, 0, 0, { wheelDelta: 1 }));
+  expect(board.render(WIDTH).map(strip).some(line => line.includes("! stale claim"))).toBe(true);
+  expect(opened).toEqual([]);
+  state.devicesError = "cli_timeout";
+  expect(board.render(WIDTH).map(strip).join("\n")).toContain("refresh failed: cli_timeout");
+
+  // The local mailbox has no device board: no tab, and a board left on it goes back to the inbox.
+  state.backend = "local";
+  text = board.render(WIDTH).map(strip);
+  expect(text[1]).toMatch(/^│ Inbox  ·  History +│$/);
+  expect(board.selection().tab).toBe("inbox");
+  board.showTab("devices");
+  expect(board.selection().tab).toBe("inbox");
 });
