@@ -12,17 +12,17 @@
 - **변경 순서:** HAM 프로토콜에 맞춰야 하는 변경은 HAM 저장소에 먼저 반영합니다. HAM은 모든 호스트를 함께 업그레이드해야 합니다.
 - **HAM 없이 쓰는 경우:** HAM이 없거나 Herdr 밖이면 local 백엔드로 동작합니다(`PI_MAILBOX_BACKEND`로 강제할 수 있습니다).
 
-## 배포 상태 (2026-12-02)
+## 배포 상태 (2026-12-09)
 
 | 호스트 | pi-mailbox | HAM | Herdr pi 통합 |
 |---|---|---|---|
-| Mac Studio | `18d63bc`(git 소스, `pi update`) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
-| macbook-pro | `18d63bc`(git 소스, `pi update`) | `dc42031`(`ham rollout`) | v9 |
-| winmini | `18d63bc`(git 소스, `pi update`) | `dc42031`(로컬 체크아웃) | v9 |
-| rogallyx | `18d63bc`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
-| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `18d63bc`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `18d63bc`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| winmax2 | `18d63bc`(git 소스, `pi update`) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
+| Mac Studio | `5076905`(git 소스, `pi update`) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
+| macbook-pro | `5076905`(git 소스, `pi update`) | `dc42031`(`ham rollout`) | v9 |
+| winmini | `5076905`(git 소스, `pi update`) | `dc42031`(로컬 체크아웃) | v9 |
+| rogallyx | `5076905`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
+| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `5076905`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `5076905`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| winmax2 | `5076905`(git 소스, `pi update`) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
 
 - HAM 열은 2026-11-28에 확인한 값입니다. Mac Studio만 2026-12-01에 다시 확인했습니다.
 - pi는 확장 코드를 프로세스 시작과 `/reload` 때만 읽습니다. `/new`와 `/resume`은 이미 읽은 코드를 그대로 씁니다. `e0337c7`부터는 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 `updated on disk, /reload to use: pi-mailbox <읽은 commit>→<현재 commit>` 한 줄이 뜹니다. `src/updates.ts`는 pi-team의 `updates.ts`(`d8a2a95`)를 그대로 복사한 파일이며, 다른 pi 확장의 사본과 한 줄을 함께 씁니다. 고칠 점은 pi-team에서 고쳐 다시 복사합니다.
