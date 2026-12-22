@@ -12,21 +12,21 @@
 - **변경 순서:** HAM 프로토콜에 맞춰야 하는 변경은 HAM 저장소에 먼저 반영합니다. HAM은 모든 호스트를 함께 업그레이드해야 합니다.
 - **HAM 없이 쓰는 경우:** HAM이 없거나 Herdr 밖이면 local 백엔드로 동작합니다(`PI_MAILBOX_BACKEND`로 강제할 수 있습니다).
 
-## 배포 상태 (2026-12-09)
+## 배포 상태 (2026-12-22)
 
 | 호스트 | pi-mailbox | HAM | Herdr pi 통합 |
 |---|---|---|---|
-| Mac Studio | `5076905`(git 소스, `pi update`) | `194be93`(GitHub 설치, `dc42031` 미반영) | v9 |
-| macbook-pro | `5076905`(git 소스, `pi update`) | `dc42031`(`ham rollout`) | v9 |
-| winmini | `5076905`(git 소스, `pi update`) | `dc42031`(로컬 체크아웃) | v9 |
-| rogallyx | `5076905`(관리 체크아웃) | `dc42031`(로컬 체크아웃) | v9 |
-| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `5076905`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
-| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `5076905`(git 소스, `pi update`) | `dc42031`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| Mac Studio | `01405eb`(git 소스, `pi update`) | `43ef2c9`(GitHub 설치, `ham rollout`) | v9 |
+| macbook-pro | `01405eb`(git 소스, `pi update`) | `43ef2c9`(GitHub 설치, `ham rollout`) | v9 |
+| winmini | `01405eb`(git 소스, `pi update`) | `43ef2c9`(로컬 체크아웃) | v9 |
+| rogallyx | `01405eb`(관리 체크아웃) | `43ef2c9`(로컬 체크아웃) | v9 |
+| EdgeDX_Cloud_Development_Server (`sjum-u22`) | `01405eb`(git 소스, `pi update`) | `43ef2c9`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
+| EdgeDX_AI_Bridge_Development_Server (`EDX-DEV2`) | `01405eb`(git 소스, `pi update`) | `43ef2c9`(GitHub 설치, macbook-pro에서 `ham rollout`) | 미확인 |
 | winmax2 | `5076905`(git 소스, `pi update`) | `dc42031`(ported 로컬 사본에 rsync, 2026-11-28) | 미확인 |
 
-- HAM 열은 2026-11-28에 확인한 값입니다. Mac Studio만 2026-12-01에 다시 확인했습니다.
+- winmax2를 뺀 6대의 두 열은 2026-12-22에 확인한 값입니다. winmax2는 전원이 꺼져 있어 갱신하지 못했고, 이전에 확인한 값을 그대로 두었습니다. 켜지면 두 가지를 모두 갱신해야 합니다.
 - pi는 확장 코드를 프로세스 시작과 `/reload` 때만 읽습니다. `/new`와 `/resume`은 이미 읽은 코드를 그대로 씁니다. `e0337c7`부터는 체크아웃이 세션이 읽은 commit보다 앞서면 입력창 위에 `updated on disk, /reload to use: pi-mailbox <읽은 commit>→<현재 commit>` 한 줄이 뜹니다. `src/updates.ts`는 pi-team의 `updates.ts`(`d8a2a95`)를 그대로 복사한 파일이며, 다른 pi 확장의 사본과 한 줄을 함께 씁니다. 고칠 점은 pi-team에서 고쳐 다시 복사합니다.
-- HAM `dc42031`부터 `pi_observed_idle`을 지원합니다. 이 HAM에서는 pi가 직접 확인한 idle로 깨우며, Herdr turn 상태를 보지 않습니다. 옛 HAM(Mac Studio)에서는 turn 상태로 판단합니다.
+- HAM `dc42031`부터 `pi_observed_idle`을 지원합니다. 이 HAM에서는 pi가 직접 확인한 idle로 깨우며, Herdr turn 상태를 보지 않습니다. 그보다 옛 HAM에서는 turn 상태로 판단합니다.
 - pi-mailbox는 HAM plugin root를 요청할 때마다 새로 찾으므로, HAM 갱신으로 root 경로가 바뀌어도 `/reload`가 필요하지 않습니다. pi-mailbox 자체를 갱신했을 때만 `/reload`가 필요합니다.
 - pi-mailbox 표의 commit은 각 호스트에서 pi가 읽는 코드의 기능 commit입니다(그 뒤의 이 문서 갱신 commit은 적지 않습니다).
 - **배포 절차(2026-12-01부터):**
@@ -40,8 +40,8 @@
 - 여러 세션이 `/tmp`에 같은 이름의 스크립트를 쓰면 서로 덮어씁니다. 원격으로 보낼 스크립트는 `mktemp`로 만듭니다.
 - winmax2의 HAM은 git이 없는 ported 사본(`~/.config/herdr/plugins/ported/herdr.agent-messenger`)이라 `ham rollout`을 쓸 수 없습니다. ledger를 백업하고(`ledger.pre-dc42031.sqlite3`), `~/workspace/development/herdr-agent-labels`를 pull한 뒤 `.git`, `tests`, `docs`, `.agents`, `.claude`, `README*`를 빼고 같은 경로로 `rsync --delete`합니다. 경로가 그대로라 다른 호스트의 peer 등록은 바꾸지 않아도 되지만, winmax2 쪽의 macbook peer(`--ssh-alias macbook`)는 다시 등록해야 합니다. skill은 체크아웃에서 `python3 -m ham skill-installer install all`로 설치합니다.
 - EdgeDX 개발 서버 두 대는 macbook-pro의 HAM peer입니다(SSH 별칭은 macbook-pro 기준). 관리 체크아웃에서는 macbook-pro를 거쳐 접속합니다. HAM을 갱신할 때 이 두 서버도 함께 갱신해야 합니다. 갱신 전에는 HAM이 `a53a293`(schema 12)이라 pi-mailbox 등록이 `unsupported_client`로 계속 실패했습니다. 갱신 전 ledger 백업은 각 서버의 `ledger.pre-194be93.sqlite3`에 있습니다.
-- 모든 갱신 호스트의 HAM ledger는 schema 13입니다. HAM skill 사본도 갱신했습니다.
-- GitHub 설치는 갱신할 때마다 plugin root 경로가 바뀝니다. HAM을 갱신하면 peer 등록(rogallyx·winmini→macbook-pro, macbook-pro↔EdgeDX 두 대)을 다시 하고, ham worker를 TERM한 뒤 `ledger worker ensure`로 새 root에서 다시 띄워야 합니다. `reload-config`만으로는 worker가 바뀌지 않습니다.
+- 2026-12-22에 갱신한 6대의 HAM ledger는 schema 14입니다. HAM skill 사본도 갱신했습니다.
+- GitHub 설치는 갱신할 때마다 plugin root 경로가 바뀝니다. HAM을 갱신하면 peer 등록(rogallyx·winmini→Mac Studio·macbook-pro, Mac Studio↔macbook-pro, macbook-pro↔EdgeDX 두 대)을 다시 하고, ham worker를 TERM한 뒤 `ledger worker ensure`로 새 root에서 다시 띄워야 합니다. `reload-config`만으로는 worker가 바뀌지 않습니다.
 - 실행 중이던 pi 세션은 `/reload`를 실행하거나 다시 시작해야 확장이 적용됩니다. 사용자가 고른 세션만 다시 시작합니다.
 
 ## 실제 환경 검증 (Mac Studio, HAM 백엔드)
