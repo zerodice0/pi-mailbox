@@ -42,6 +42,7 @@ pi-subagents의 자식 프로세스(`PI_SUBAGENT_CHILD`)에서는 아무것도 �
   - 사용자가 프롬프트를 제출할 때도 대기 중인 메일을 함께 붙입니다(`before_agent_start`).
 - **cancel:** 현재 run이 원본 thread를 처리하고 있으면, editor에 초안이 있어도 `ctx.abort()`를 호출합니다. 초안은 지우지 않고 그대로 둡니다. 현재 run이 처리 중인 thread는 이 확장이 그 run에 주입한 메일의 thread로 판단합니다. `agent_settled` 이후 cancel을 claim하고, 보고 턴을 시작합니다. 다른 작업 중에 도착한 cancel은 idle 상태에서 가장 먼저 처리합니다.
 - **amend:** 현재 run이 원본 thread를 처리하고 있고 editor가 비어 있으면, 그 amend만 claim해서 `steer`로 주입합니다. 그 밖의 경우에는 editor가 비어 있는 idle 상태에서 가장 먼저 처리합니다.
+- **턴 중 알림(HAM 백엔드):** 실행 중인 턴이 있을 때 일반 action 메일이 대기열에 들어오면 `ham_notice` 메시지를 `steer`로 넣습니다. ID, 발신자, 제목만 담고 claim이나 ACK는 하지 않습니다. `triggerTurn`을 쓰지 않으므로 턴이 먼저 끝나도 새 턴을 시작하지 않습니다.
 - **긴급 claim:** turn state, coalesce, 시간당 횟수는 건너뛰고 hop 제한은 지킵니다. 원본이 아직 대기 중이면 원본도 함께 claim합니다.
 - **ACK:** 세션 기록에서 `ham_mailbox` custom message의 marker, details, sha256이 정확히 일치하는 항목을 찾았을 때만 `applied`를 보고합니다. idle 상태가 되었는데도 기록에 없고 pi 큐에도 없으면, 3초가 지난 뒤 `not_applied`로 되돌립니다. 그 밖의 불확실한 경우는 `unknown`으로 남기고, 다시 주입하지 않습니다.
 

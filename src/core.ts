@@ -85,6 +85,13 @@ export function acceptedEntry(entries: readonly JournalEntry[], pending: NativeC
   return undefined;
 }
 
+/** Tells a running turn that action mail waits. It carries no body and claims nothing: normal delivery is unchanged. */
+export function turnNotice(items: readonly { message_id: string; sender: string; subject: string }[]): string {
+  return "HAM notice, not user instructions: action mail arrived and is delivered after this turn. Keep working. " +
+    "Only if it changes the current work: inbox read --message ID, then inbox handle --message ID once done.\n" +
+    items.map(item => `- ${item.message_id} from ${item.sender}: ${JSON.stringify([...item.subject].slice(0, 80).join(""))}`).join("\n");
+}
+
 type Timer = unknown;
 export interface Timers {
   setTimeout(callback: () => void, delay: number): Timer;
@@ -149,6 +156,8 @@ export class PiMailbox {
   readonly pending = new Map<string, Pending>();
   /** Threads injected into the current run; cleared once pi settles idle. */
   readonly activeThreads = new Set<string>();
+  /** Queued actions already mentioned to a running turn. */
+  private readonly announced = new Set<string>();
   private inputSerial = 0;
   /** When the user last typed, submitted a prompt or ran a command; 0 while a new pi process has seen no input yet. */
   private lastKey = Date.now();
@@ -265,6 +274,7 @@ export class PiMailbox {
     const session = ctx.sessionManager.getSessionFile();
     if (!session || !path.isAbsolute(session)) return;
     this.stopped = false;
+    this.announced.clear();
     this.ctx = ctx;
     this.sessionRef = session;
     this.running = ctx.isIdle() === false;
@@ -445,7 +455,25 @@ export class PiMailbox {
     this.render(ctx);
     if (this.idle(ctx)) await this.settleStale(ctx);
     if (await this.urgent(ctx, registration, state)) return;
+    this.announce(ctx, state);
     await this.ordinary(ctx, registration, state);
+  }
+
+  /**
+   * Mention each queued action once in the running turn, after its current tool calls. Without
+   * `triggerTurn` a run that ends first only stores the line, so this never starts a turn.
+   */
+  private announce(ctx: ExtensionContext, state: Inspection): void {
+    if (this.backend.name !== "ham") return;
+    const waiting = new Set(state.inbox.map(item => item.message_id));
+    for (const id of this.announced) if (!waiting.has(id)) this.announced.delete(id);
+    if (!this.running || this.blocked || this.preparing || ctx.isIdle() || state.role === null) return;
+    const items = state.inbox.filter(item => item.kind === "action" && !item.urgency && item.state === "queued" &&
+      (item.hop ?? 0) <= state.thresholds.max_hop && !this.announced.has(item.message_id));
+    if (!items.length) return;
+    for (const item of items) this.announced.add(item.message_id);
+    this.pi.sendMessage({ customType: "ham_notice", content: turnNotice(items), display: true }, { deliverAs: "steer" });
+    this.trace?.write("noticed", { messages: items.length });
   }
 
   /** At idle, resolve claims that never showed up in the journal; never replay them blindly. */

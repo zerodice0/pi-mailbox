@@ -181,6 +181,35 @@ test("ordinary mail waits while pi is busy, for HAM role/turn gates and never cl
   expect(harness.claimCalls()).toEqual([]);
 });
 
+test("a running turn hears about each queued action once; at idle the mail is delivered as before", async () => {
+  const harness = new Harness();
+  await harness.start();
+  const item = (message_id: string, overrides = {}) => ({ message_id, thread_id: THREAD_A, kind: "action", urgency: null,
+    target_message_id: null, sender: "alpha/fox", subject: "build broke", preview: "secret body", state: "queued", created_at: 1, hop: 0, ...overrides });
+  const inbox = [item("m1"), item("f1", { kind: "fyi" }), item("u1", { urgency: "amend" }), item("h1", { hop: 11 }), item("d1", { state: "delivering" })];
+  harness.state = inspection({ has_action: true, queued_total: 4, inbox });
+  harness.idle = false;
+  await harness.kick();
+  expect(harness.sent).toEqual([]);  // Busy without a running turn, e.g. compaction.
+  harness.mailbox.agentStart(harness.context);
+  harness.mailbox.prompt(true, harness.context, "select");
+  await harness.kick();
+  expect(harness.sent).toEqual([]);
+  harness.mailbox.prompt(false, harness.context, "select");
+  await harness.kick(); await harness.kick();
+  expect(harness.sent).toHaveLength(1);
+  expect(harness.sent[0].options).toEqual({ deliverAs: "steer" });
+  expect(harness.sent[0].message.customType as string).toBe("ham_notice");
+  expect(harness.sent[0].message.content.split("\n").slice(1)).toEqual(['- m1 from alpha/fox: "build broke"']);
+  expect(harness.sent[0].message.content).not.toContain("secret body");
+  expect(harness.claimCalls()).toEqual([]);
+  harness.idle = true; harness.mailbox.settled(harness.context);
+  harness.claims.push(bundle([THREAD_A]));
+  await harness.kick();
+  expect(harness.sent).toHaveLength(2);
+  expect(harness.sent[1].message.customType).toBe("ham_mailbox");
+});
+
 test("cancel aborts only the run working on the cancelled thread, even over a draft, then reports at idle", async () => {
   const harness = new Harness();
   await harness.start();

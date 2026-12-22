@@ -63,7 +63,7 @@ function inspection(value: Request): Inspection {
       urgency: urgency(row.urgency), target_message_id: row.target_message_id === null || row.target_message_id === undefined
         ? null : string(row.target_message_id),
       sender: text(row.sender), subject: text(row.subject), preview: text(row.preview), state: string(row.state),
-      created_at: number(row.created_at) };
+      created_at: number(row.created_at), hop: row.hop === undefined ? undefined : number(row.hop) };
   });
   return { thresholds: { idle_minutes: number(thresholds.idle_minutes), coalesce_seconds: number(thresholds.coalesce_seconds),
       wakes_per_hour: number(thresholds.wakes_per_hour), max_hop: number(thresholds.max_hop) },

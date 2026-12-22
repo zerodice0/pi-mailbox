@@ -19,6 +19,8 @@ export interface UrgentItem { message_id: string; urgency: Urgency; target_messa
 export interface InboxItem {
   message_id: string; thread_id: string; kind: string; urgency: Urgency | null; target_message_id: string | null;
   sender: string; subject: string; preview: string; state: string; created_at: number;
+  /** Relay count; mail beyond `max_hop` is never woken for. Absent from the local backend. */
+  hop?: number;
 }
 /**
  * One message as the history tab and the reader show it, seen from this session. The waiting list
